@@ -45,6 +45,16 @@ public:
     /// Default persistent log path (override with LEDGERBULL_ENGINE_LOG_PATH env var).
     static std::string default_log_path();
 
+    /// Per-line integrity checksum: FNV-1a 64-bit rendered as lowercase hex. Chosen because it
+    /// is defined byte-for-byte and therefore identical across compilers, standard libraries
+    /// and platforms — a log written on one toolchain must verify on another.
+    static std::string checksum_for(const std::string& payload);
+
+    /// Checksum format used by logs written before FNV-1a (std::hash<std::string>, decimal).
+    /// Accepted on read for backward compatibility only; never written. std::hash is not
+    /// stable across toolchains, so such lines may stop verifying after an upgrade.
+    static std::string legacy_checksum_for(const std::string& payload);
+
 private:
     std::string path_;
     std::uint64_t next_index_{1};
@@ -52,7 +62,7 @@ private:
     void ensure_open();
     void append_line(const std::string& line);
     void scan_next_index();
-    static std::string checksum_for(const std::string& payload);
+    static bool checksum_matches(const std::string& payload, const std::string& checksum);
     static std::string serialize_submit(std::uint64_t index, const Order& order, Sequence seq);
     static std::string serialize_cancel(std::uint64_t index, OrderId order_id);
     static bool parse_line(const std::string& line, EngineEvent* out, std::string* checksum_out);

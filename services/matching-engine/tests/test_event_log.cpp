@@ -204,3 +204,62 @@ TEST_CASE(corrupt_trailing_line_skipped) {
     CHECK(rebuilt.book().best_bid().has_value());
     CHECK_EQ(rebuilt.replay_warnings().size(), static_cast<std::size_t>(1));
 }
+
+// 8. Checksum is toolchain-independent (FNV-1a 64 reference vectors) and legacy
+//    std::hash lines written by older builds still load.
+TEST_CASE(checksum_is_stable_fnv1a64) {
+    // Reference values from the FNV-1a 64-bit specification.
+    CHECK_EQ(ledgerbull::EventLog::checksum_for(""), std::string("cbf29ce484222325"));
+    CHECK_EQ(ledgerbull::EventLog::checksum_for("a"), std::string("af63dc4c8601ec8c"));
+    CHECK_EQ(ledgerbull::EventLog::checksum_for("foobar"), std::string("85944171f73967e8"));
+}
+
+TEST_CASE(legacy_std_hash_checksum_still_loads) {
+    const std::string path = test_log_path("legacy_checksum");
+    remove_log(path);
+
+    const std::string payload = "1|SUBMIT|7|BTC-USD|BUY|LIMIT|100|5|1";
+    {
+        std::ofstream out(path);
+        out << payload << '|' << ledgerbull::EventLog::legacy_checksum_for(payload) << '\n';
+    }
+
+    MatchingEngine rebuilt("BTC-USD", path, true);
+    CHECK_EQ(rebuilt.book().size(), static_cast<std::size_t>(1));
+    CHECK(rebuilt.book().best_bid().has_value());
+    CHECK_EQ(rebuilt.replay_warnings().size(), static_cast<std::size_t>(0));
+}
+
+TEST_CASE(tampered_line_is_rejected) {
+    const std::string path = test_log_path("tampered");
+    remove_log(path);
+
+    {
+        MatchingEngine engine("BTC-USD", path, false);
+        engine.submit_order(limit_buy(1, 100, 5));
+        engine.submit_order(limit_buy(2, 101, 5));
+    }
+    // Flip the quantity of the FIRST line (not trailing) without updating its checksum.
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        std::string l;
+        while (std::getline(in, l)) lines.push_back(l);
+    }
+    CHECK_EQ(lines.size(), static_cast<std::size_t>(2));
+    const auto pos = lines[0].find("|100|5|");
+    CHECK(pos != std::string::npos);
+    lines[0].replace(pos, 7, "|100|9|");
+    {
+        std::ofstream out(path);
+        for (const auto& l : lines) out << l << '\n';
+    }
+
+    bool threw = false;
+    try {
+        MatchingEngine rebuilt("BTC-USD", path, true);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+}

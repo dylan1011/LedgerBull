@@ -38,18 +38,21 @@ public class PositionService {
     private final LotRepository lotRepository;
     private final MarketPriceClient marketPriceClient;
     private final PostTradeRiskMonitor postTradeRiskMonitor;
+    private final SymbolRiskStatusService symbolRiskStatusService;
 
     public PositionService(
             ProcessedFillRepository processedFillRepository,
             PositionRepository positionRepository,
             LotRepository lotRepository,
             MarketPriceClient marketPriceClient,
-            PostTradeRiskMonitor postTradeRiskMonitor) {
+            PostTradeRiskMonitor postTradeRiskMonitor,
+            SymbolRiskStatusService symbolRiskStatusService) {
         this.processedFillRepository = processedFillRepository;
         this.positionRepository = positionRepository;
         this.lotRepository = lotRepository;
         this.marketPriceClient = marketPriceClient;
         this.postTradeRiskMonitor = postTradeRiskMonitor;
+        this.symbolRiskStatusService = symbolRiskStatusService;
     }
 
     /**
@@ -181,7 +184,17 @@ public class PositionService {
         if (symbol == null || symbol.isBlank()) {
             return Optional.empty();
         }
-        return positionRepository.findBySymbol(symbol.trim()).map(this::buildPositionView);
+        String sym = symbol.trim();
+        Optional<PositionEntity> existing = positionRepository.findBySymbol(sym);
+        if (existing.isPresent()) {
+            return Optional.of(buildPositionView(existing.get()));
+        }
+        // No position row yet — still surface a KILLED kill-state so execution can block.
+        var risk = symbolRiskStatusService.getOrDefaultActive(sym);
+        if (risk.isKilled()) {
+            return Optional.of(emptyPositionWithRisk(sym, risk));
+        }
+        return Optional.empty();
     }
 
     /**
@@ -200,6 +213,7 @@ public class PositionService {
         String symbol = position.getSymbol();
         Optional<Long> currentPrice = marketPriceClient.getLatestPriceTicks(symbol);
         Optional<Long> unrealized = currentPrice.map(price -> sumUnrealized(symbol, price));
+        var risk = symbolRiskStatusService.getOrDefaultActive(symbol);
 
         return new PositionSummaryResponse(
                 symbol,
@@ -209,7 +223,24 @@ public class PositionService {
                 unrealized.orElse(null),
                 unrealized.map(Money::toHuman).orElse(null),
                 currentPrice.orElse(null),
-                currentPrice.map(Money::toHuman).orElse(null));
+                currentPrice.map(Money::toHuman).orElse(null),
+                risk.getStatus(),
+                risk.getReason());
+    }
+
+    private PositionSummaryResponse emptyPositionWithRisk(
+            String symbol, com.ledgerbull.position.entity.SymbolRiskStatusEntity risk) {
+        return new PositionSummaryResponse(
+                symbol,
+                0L,
+                0L,
+                Money.toHuman(0L),
+                null,
+                null,
+                null,
+                null,
+                risk.getStatus(),
+                risk.getReason());
     }
 
     private long sumUnrealized(String symbol, long currentPriceTicks) {

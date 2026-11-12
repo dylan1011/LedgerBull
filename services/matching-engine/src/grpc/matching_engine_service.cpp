@@ -3,6 +3,7 @@
 #include "ledgerbull/matching_engine.hpp"
 
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 
@@ -94,12 +95,6 @@ MatchingEngineServiceImpl::MatchingEngineServiceImpl(ledgerbull::MatchingEngine*
         return ::grpc::Status::OK;
     }
 
-    if (find_resting_order(*engine_, *order_id)) {
-        response->set_accepted(false);
-        response->set_reject_reason("duplicate order_id already resting in book");
-        return ::grpc::Status::OK;
-    }
-
     const auto side = to_engine_side(request->side(), &err);
     if (!side) {
         response->set_accepted(false);
@@ -123,6 +118,16 @@ MatchingEngineServiceImpl::MatchingEngineServiceImpl(ledgerbull::MatchingEngine*
     if (*type == OrderType::LIMIT && request->price() <= 0) {
         response->set_accepted(false);
         response->set_reject_reason("LIMIT orders require a positive price (ticks)");
+        return ::grpc::Status::OK;
+    }
+
+    // Everything that touches the engine (duplicate check, match, resting lookup) happens
+    // under one lock so two concurrent submits cannot interleave.
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+
+    if (find_resting_order(*engine_, *order_id)) {
+        response->set_accepted(false);
+        response->set_reject_reason("duplicate order_id already resting in book");
         return ::grpc::Status::OK;
     }
 
@@ -159,6 +164,7 @@ MatchingEngineServiceImpl::MatchingEngineServiceImpl(ledgerbull::MatchingEngine*
         return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, err);
     }
 
+    std::lock_guard<std::mutex> lock(engine_mutex_);
     response->set_cancelled(engine_->cancel_order(*order_id));
     return ::grpc::Status::OK;
 }
@@ -167,6 +173,7 @@ MatchingEngineServiceImpl::MatchingEngineServiceImpl(ledgerbull::MatchingEngine*
         ::grpc::ServerContext* /*context*/,
         const ::ledgerbull::api::BookQueryRequest* request,
         ::ledgerbull::api::BookQueryResponse* response) {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
     const std::string& symbol =
             request->symbol().empty() ? engine_->book().symbol() : request->symbol();
     const OrderBook& book = engine_->book_for(symbol);

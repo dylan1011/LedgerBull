@@ -8,7 +8,7 @@
 
 ## Status
 
-**Done and tested up to Phase 4.** The full path works end to end: live price comes in, the order is checked, the C++ engine matches it, the order and fills are saved, the order state is tracked on both sides, you can query and cancel it, and then positions, realized profit (FIFO), and unrealized profit (live price) are worked out and can be queried.
+**Done and tested up to Phase 5.** The full path works end to end: live price comes in, the order is checked against pre-trade risk limits, the C++ engine matches it, the order and fills are saved, the order state is tracked on both sides, you can query and cancel it, positions/PnL are worked out, and post-trade risk monitoring can trip a per-symbol kill switch on a realized-loss breach.
 
 | Phase | What it covers | Status |
 |-------|----------------|--------|
@@ -17,7 +17,7 @@
 | 2 | Matching engine (order book, matching, crash recovery, gRPC) + execution | ✅ Done |
 | 3 | Order lifecycle — state machine, saving, query and cancel | ✅ Done |
 | 4 | Positions and profit (net position, FIFO realized PnL, live unrealized PnL, query endpoints) | ✅ Done |
-| 5 | Risk engine | ⬜ Planned |
+| 5 | Risk engine — pre-trade checks (5A/5B), post-trade monitor (5E), loss-limit kill switch (5F) | ✅ Done |
 | 6 | AI/ML signals (Python) | ⬜ Planned |
 | 7 | Full pipeline (data → decision → execution → risk) | ⬜ Planned |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ⬜ Planned |
@@ -32,8 +32,10 @@
 
 Full documents live in the [`docs/`](docs/) folder:
 
+- **[PROJECT.md](docs/PROJECT.md)** — developer handoff guide: end-to-end flow, services/ports, APIs, risk, how to run, CI/security policy, pitfalls, and first-week onboarding.
 - **LedgerBull.docx** — the complete project document: concept, problem, proposed solution, full system design and architecture (with a color-coded diagram), data model, API reference, PnL math, key design decisions, cost, roadmap, and glossary.
 - **LedgerBull-Development-Story-and-Issues.docx** — the build story phase by phase, every real bug faced and how it was fixed, and an FAQ of common questions about the project.
+- **adr/** — Architecture Decision Records (e.g. tech stack).
 
 ---
 
@@ -122,6 +124,12 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - **Money as integer ticks** — all money is stored and computed as whole numbers (no floating-point drift), turned into decimals only for display.
 - **Query endpoints** — `GET /api/positions` (all symbols) and `GET /api/positions/{symbol}` return net quantity, realized PnL, and unrealized PnL together (with human-readable forms). Both go through one shared builder, so the list and the single-symbol response always match.
 
+**Phase 5 — Risk engine.**
+- **Pre-trade checks (5A/5B)**, in `execution-service`'s `RiskEngine`: order size, notional (USD), projected net position per symbol, and fat-finger price-distance — evaluated before an order reaches the matching engine, fail-closed when a dependency (position data, market price) is unavailable.
+- **Post-trade monitor (5E)**, in `position-service`'s `PostTradeRiskMonitor`: runs on every recompute, detects position-limit and realized-loss breaches, and records them to a durable `risk_events` audit table (idempotent — no duplicate events for an unchanged ongoing breach).
+- **Loss-limit kill switch (5F)**: a per-symbol `symbol_risk_status` row (ACTIVE/KILLED) trips automatically when realized loss breaches the configured limit; execution's pre-trade check reads this and blocks the halted symbol. Clears **only** via a deliberate manual `POST /api/positions/{symbol}/risk/reset` call (`{"confirm": true}`) — there is no automatic recovery when losses improve.
+- Risk logic for both pre-trade and post-trade lives directly in `execution-service` and `position-service` rather than a separate `risk-service` — see the repository-layout note below.
+
 ---
 
 ## Architecture (matching engine)
@@ -167,8 +175,11 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   ├── matching-engine/           # C++ order book + matching   [built]
 │   ├── execution-service/         # checks, saving,             [built]
 │   │                              #   state machine, query/cancel
-│   ├── position-service/          # positions, FIFO PnL, PnL    [built]
-│   ├── risk-service/              # risk engine + Python        [planned]
+│   ├── position-service/          # positions, FIFO PnL, post-trade
+│   │                              #   risk monitor, kill switch [built]
+│   ├── risk-service/              # empty placeholder — risk logic actually
+│   │                              #   lives in execution-service (pre-trade)
+│   │                              #   and position-service (post-trade)
 │   ├── strategy-signal-service/   # signals + Python           [planned]
 │   └── alert-service/             # alerts                     [planned]
 ├── frontend/                      # Next.js dashboard          [scaffolded]
@@ -240,3 +251,4 @@ curl http://localhost:8083/api/positions
 - **Real data, simulated execution.** Crypto uses live real-time data; equities (later) will use free delayed data as a simulation. No real trades are placed — that needs a broker license and is out of scope.
 - **Left for later phases on purpose:** TLS/mTLS + auth + rate limiting (Phase 8); circuit breakers + failover (Phase 9); observability (Phase 10); backups (Phase 12).
 - **Known limits (free single-VM setup):** the matching engine is single-threaded for now; there is no true high-availability failover (that needs paid multi-node infra); exchange-grade microsecond latency is not a goal on shared free infra. These are clear, on-purpose trade-offs, not mistakes.
+- **Single-instance assumption in risk state:** `execution-service`'s `PositionClient` position cache, `position-service`'s `PostTradeRiskMonitor` breach-dedup maps, and its `FillIngestionScheduler` poller all hold per-JVM in-memory state with no cross-instance sharing or leader election. Each is safe as a single instance (the normal deployment here) but would need a shared cache and/or leader election before running either service as more than one replica.

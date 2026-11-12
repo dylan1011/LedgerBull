@@ -11,6 +11,10 @@ spring:
   jpa:
     hibernate:
       ddl-auto: validate      # schema managed by Flyway in later sub-phases
+    # Do not hold a DB connection open for the whole HTTP request (order path calls
+    # position-service + the engine over the network; holding a connection across that
+    # would starve the pool under load).
+    open-in-view: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect

@@ -33,6 +33,7 @@
 		<httpcore5.version>5.4.3</httpcore5.version>
 		<log4j2.version>2.26.1</log4j2.version>
 		<spring-cloud.version>2025.0.3</spring-cloud.version>
+		<jackson-bom.version>2.22.3</jackson-bom.version>
 	</properties>
 	<dependencies>
 		<dependency>
@@ -93,6 +94,18 @@
 				<version>4.1.137.Final</version>
 				<type>pom</type>
 				<scope>import</scope>
+			</dependency>
+			<!-- CVE-2026-8763 / CVE-2026-13506: bcprov-jdk18on transitive via spring-cloud-context -->
+			<dependency>
+				<groupId>org.bouncycastle</groupId>
+				<artifactId>bcprov-jdk18on</artifactId>
+				<version>1.85</version>
+			</dependency>
+			<!-- CVE-2026-102554: guava transitive via eureka-client -->
+			<dependency>
+				<groupId>com.google.guava</groupId>
+				<artifactId>guava</artifactId>
+				<version>33.4.8-jre</version>
 			</dependency>
 		</dependencies>
 	</dependencyManagement>

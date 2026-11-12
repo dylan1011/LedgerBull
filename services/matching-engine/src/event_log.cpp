@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <ios>
 #include <sstream>
 #include <stdexcept>
 
@@ -76,7 +77,23 @@ void EventLog::scan_next_index() {
 }
 
 std::string EventLog::checksum_for(const std::string& payload) {
+    // FNV-1a 64-bit (offset basis 14695981039346656037, prime 1099511628211).
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char c : payload) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    std::ostringstream os;
+    os << std::hex << h;
+    return os.str();
+}
+
+std::string EventLog::legacy_checksum_for(const std::string& payload) {
     return std::to_string(std::hash<std::string>{}(payload));
+}
+
+bool EventLog::checksum_matches(const std::string& payload, const std::string& checksum) {
+    return checksum_for(payload) == checksum || legacy_checksum_for(payload) == checksum;
 }
 
 void EventLog::append_line(const std::string& line) {
@@ -156,7 +173,7 @@ bool EventLog::parse_line(const std::string& line, EngineEvent* out, std::string
             payload << parts[0] << '|' << parts[1] << '|' << parts[2] << '|' << parts[3]
                     << '|' << parts[4] << '|' << parts[5] << '|' << parts[6] << '|'
                     << parts[7] << '|' << parts[8];
-            return checksum_for(payload.str()) == *checksum_out;
+            return checksum_matches(payload.str(), *checksum_out);
         }
         if (type == "CANCEL") {
             if (parts.size() != 4) {
@@ -168,7 +185,7 @@ bool EventLog::parse_line(const std::string& line, EngineEvent* out, std::string
 
             std::ostringstream payload;
             payload << parts[0] << '|' << parts[1] << '|' << parts[2];
-            return checksum_for(payload.str()) == *checksum_out;
+            return checksum_matches(payload.str(), *checksum_out);
         }
     } catch (const std::exception&) {
         return false;

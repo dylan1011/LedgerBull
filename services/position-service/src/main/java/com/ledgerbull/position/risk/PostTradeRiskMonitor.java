@@ -4,21 +4,31 @@ import com.ledgerbull.position.config.RiskProperties;
 import com.ledgerbull.position.entity.RiskEventEntity;
 import com.ledgerbull.position.money.Money;
 import com.ledgerbull.position.repository.RiskEventRepository;
+import com.ledgerbull.position.service.SymbolRiskStatusService;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Post-trade risk detection (Phase 5E). Reads settled net position / realized PnL after
- * recompute and persists durable {@link RiskEventEntity} rows on breach. Does not block
- * orders (kill switch is 5F). Never throws to the caller — ingestion/recompute must not break.
+ * Post-trade risk detection (Phase 5E) + kill-switch trip on LOSS_BREACH (Phase 5F).
+ * Reads settled net position / realized PnL after recompute, persists durable risk events,
+ * and marks the symbol KILLED when loss limit is breached. Never throws to the caller.
  *
- * <p>Idempotency / no-spam: record a new event only when the symbol <em>transitions into</em>
- * breach for that event type, or when an ongoing breach <em>materially worsens</em>
- * (|observed| grows by at least 10% of the limit). Recovering then re-breaching counts as a
- * new transition. Process-local state is seeded from the latest DB event on first evaluate.
+ * <p>Idempotency / no-spam for events: record a new event only when the symbol
+ * <em>transitions into</em> breach, or when an ongoing breach <em>materially worsens</em>.
+ * Kill-state is set whenever loss is currently breached (idempotent if already KILLED).
+ *
+ * <p>Transaction isolation: each evaluation runs in its own {@code REQUIRES_NEW} transaction.
+ * The caller (recompute) is itself transactional, and a swallowed exception from a nested
+ * {@code @Transactional} call would otherwise mark the caller's transaction rollback-only and
+ * surface as {@code UnexpectedRollbackException} at commit. Isolating the evaluation means a
+ * risk-event or kill-state failure is logged and dropped without poisoning the recompute, and
+ * a successful kill-state write is durable even if the recompute later fails.
  */
 @Component
 public class PostTradeRiskMonitor {
@@ -31,30 +41,47 @@ public class PostTradeRiskMonitor {
 
     private final RiskProperties limits;
     private final RiskEventRepository riskEventRepository;
+    private final SymbolRiskStatusService symbolRiskStatusService;
+    private final TransactionTemplate isolatedTx;
 
-    /** key = symbol|eventType → currently considered in-breach from last evaluation. */
+    /**
+     * key = symbol|eventType → currently considered in-breach from last evaluation.
+     *
+     * <p>Single-instance assumption: these maps are per-JVM, not shared/replicated. Running
+     * position-service as more than one instance would let each replica track breach state
+     * independently, causing duplicate or missed no-spam suppression across replicas.
+     */
     private final Map<String, Boolean> inBreachByKey = new ConcurrentHashMap<>();
     private final Map<String, Long> lastObservedByKey = new ConcurrentHashMap<>();
 
-    public PostTradeRiskMonitor(RiskProperties limits, RiskEventRepository riskEventRepository) {
+    public PostTradeRiskMonitor(
+            RiskProperties limits,
+            RiskEventRepository riskEventRepository,
+            SymbolRiskStatusService symbolRiskStatusService,
+            PlatformTransactionManager transactionManager) {
         this.limits = limits;
         this.riskEventRepository = riskEventRepository;
+        this.symbolRiskStatusService = symbolRiskStatusService;
+        this.isolatedTx = new TransactionTemplate(transactionManager);
+        this.isolatedTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     /**
      * Evaluate settled state for {@code symbol}. Safe to call from the recompute path;
-     * failures are logged only.
+     * failures are logged only and never affect the caller's transaction.
      */
     public void evaluateAfterFill(String symbol, long netPosition, long realizedPnlTicks) {
+        if (symbol == null || symbol.isBlank()) {
+            return;
+        }
+        String sym = symbol.trim();
         try {
-            if (symbol == null || symbol.isBlank()) {
-                return;
-            }
-            String sym = symbol.trim();
-            evaluatePosition(sym, netPosition);
-            evaluateLoss(sym, realizedPnlTicks);
+            isolatedTx.executeWithoutResult(status -> {
+                evaluatePosition(sym, netPosition);
+                evaluateLoss(sym, realizedPnlTicks);
+            });
         } catch (RuntimeException ex) {
-            log.error("Post-trade risk evaluation failed for {}: {}", symbol, ex.getMessage(), ex);
+            log.error("Post-trade risk evaluation failed for {}: {}", sym, ex.getMessage(), ex);
         }
     }
 
@@ -92,16 +119,24 @@ public class PostTradeRiskMonitor {
         boolean was = inBreachByKey.getOrDefault(key, false);
         long lossMagnitude = breached ? -realizedPnlTicks : 0L;
         if (breached && (!was || materiallyWorse(key, lossMagnitude, limitTicks))) {
-            persist(
-                    symbol,
-                    TYPE_LOSS_BREACH,
-                    realizedPnlTicks,
-                    limitTicks,
+            String detail =
                     "realized pnl "
                             + Money.toHuman(realizedPnlTicks)
                             + " exceeds max loss "
                             + limitUsd
-                            + " USD");
+                            + " USD";
+            persist(symbol, TYPE_LOSS_BREACH, realizedPnlTicks, limitTicks, detail);
+        }
+        // Phase 5F: whenever loss is currently breached, ensure kill-switch is tripped
+        // (idempotent if already KILLED). Does not auto-clear when loss recovers.
+        if (breached) {
+            symbolRiskStatusService.tripKill(
+                    symbol,
+                    "loss limit breached (realized pnl "
+                            + Money.toHuman(realizedPnlTicks)
+                            + ", max loss "
+                            + limitUsd
+                            + " USD)");
         }
         inBreachByKey.put(key, breached);
         if (breached) {

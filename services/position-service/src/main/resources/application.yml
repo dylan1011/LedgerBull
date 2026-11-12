@@ -39,7 +39,9 @@ ledgerbull:
   risk:
     max-net-position-per-symbol: 10000
     max-realized-loss-usd: 50000
+    # Phase 5F: shared secret for POST /api/positions/{symbol}/risk/reset (header
+    # X-Risk-Admin-Token). Empty = unauthenticated (local dev only; a WARN is logged).
+    admin-token: ${RISK_ADMIN_TOKEN:}
   position:
     # Auto-poll execution for new fills (ingest chains to recompute when ingested > 0).
     ingest-poll-ms: 5000
-

@@ -51,6 +51,11 @@ public class RiskEngine {
      * Position projection uses the full requested quantity as the worst-case fill (a limit may
      * not fully fill, but pre-trade caps at the requested size). Fat-finger applies to LIMIT
      * only; MARKET skips the price-distance test but still runs size/notional/position.
+     *
+     * <p>Position limit: an order that would leave {@code |projected| > max} is rejected
+     * <em>unless</em> it strictly reduces exposure on the same side (see
+     * {@link #reducesExposure(long, long)}). Without that exemption a position that is already
+     * over the limit could never be unwound through the order path.
      */
     public RiskDecision evaluateNewOrder(
             String symbol, String side, String type, Double price, Long quantity) {
@@ -95,18 +100,33 @@ public class RiskEngine {
             }
         }
 
-        // 3. Position limit — project worst-case full fill of requested quantity
+        // 3. Kill-switch + position limit (same position-service fetch; fail-closed)
         NetPositionResult position = positionClient.getNetPosition(symbol);
         if (position instanceof NetPositionResult.Unavailable) {
             if (limits.failClosed()) {
                 return RiskDecision.reject("position data unavailable (fail-closed)");
             }
         } else if (position instanceof NetPositionResult.Available available) {
+            if (available.killed()) {
+                return RiskDecision.reject("symbol " + symbol + " halted: loss limit breached");
+            }
+            long current = available.netQuantity();
             long delta = isBuy ? quantity : -quantity;
-            long projected = available.netQuantity() + delta;
+            long projected = current + delta;
             if (Math.abs(projected) > limits.maxNetPositionPerSymbol()) {
-                return RiskDecision.reject(
-                        "projected position " + projected + " exceeds max " + limits.maxNetPositionPerSymbol());
+                if (reducesExposure(current, projected)) {
+                    log.info(
+                            "Allowing risk-reducing {} {} on {}: net {} -> {} (max {})",
+                            side,
+                            quantity,
+                            symbol,
+                            current,
+                            projected,
+                            limits.maxNetPositionPerSymbol());
+                } else {
+                    return RiskDecision.reject(
+                            "projected position " + projected + " exceeds max " + limits.maxNetPositionPerSymbol());
+                }
             }
         }
 
@@ -134,6 +154,16 @@ public class RiskEngine {
         }
 
         return RiskDecision.allow();
+    }
+
+    /**
+     * True when {@code projected} is strictly smaller in absolute terms than {@code current} and
+     * on the same side (or flat). A sign flip is a brand-new position in the other direction and
+     * must satisfy the cap on its own merits, so it is never treated as "reducing".
+     */
+    static boolean reducesExposure(long current, long projected) {
+        return Math.abs(projected) < Math.abs(current)
+                && Long.signum(projected) * Long.signum(current) >= 0;
     }
 
     public RiskProperties limits() {

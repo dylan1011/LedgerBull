@@ -5,6 +5,7 @@ import com.ledgerbull.marketdata.repository.MarketTickRepository;
 import com.ledgerbull.marketdata.web.dto.LatestPriceResponse;
 import com.ledgerbull.marketdata.web.dto.TickResponse;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -15,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -27,6 +29,10 @@ import org.springframework.stereotype.Service;
  * thread</b> via a bounded single-thread executor — so a slow or down Redis (which can block until
  * the client times out) can never stall the market-data feed. Cache updates that can't keep up are
  * simply dropped (the newest price will refresh the cache once Redis recovers).
+ *
+ * <p>Staleness: every cached price carries a TTL ({@code marketdata.latest-ttl-seconds}). If the
+ * feed dies, the key expires and downstream readers (execution risk checks, position unrealized
+ * PnL) see "no price" and fail closed instead of silently using a stale quote.
  */
 @Service
 public class MarketTickService {
@@ -37,6 +43,7 @@ public class MarketTickService {
     private final StringRedisTemplate redisTemplate;
     private final MarketTickRepository repository;
     private final TickBatchWriter batchWriter;
+    private final Duration latestTtl;
 
     // Off-thread, bounded cache updater so Redis latency/outages never block the ingestion path.
     private final ThreadPoolExecutor cacheExecutor = new ThreadPoolExecutor(
@@ -50,10 +57,13 @@ public class MarketTickService {
     private final AtomicLong cacheFailures = new AtomicLong();
 
     public MarketTickService(StringRedisTemplate redisTemplate, MarketTickRepository repository,
-            TickBatchWriter batchWriter) {
+            TickBatchWriter batchWriter,
+            @Value("${marketdata.latest-ttl-seconds:120}") long latestTtlSeconds) {
         this.redisTemplate = redisTemplate;
         this.repository = repository;
         this.batchWriter = batchWriter;
+        this.latestTtl = Duration.ofSeconds(Math.max(1L, latestTtlSeconds));
+        log.info("Latest-price cache TTL: {}s (stale prices expire; readers fail closed)", latestTtl.toSeconds());
     }
 
     /** Buffer the tick for batched persistence, then refresh the Redis latest-price cache off-thread. */
@@ -63,7 +73,7 @@ public class MarketTickService {
     }
 
     private void setLatestPriceInCache(String symbol, double price) {
-        redisTemplate.opsForValue().set(LATEST_KEY_PREFIX + symbol, Double.toString(price));
+        redisTemplate.opsForValue().set(LATEST_KEY_PREFIX + symbol, Double.toString(price), latestTtl);
     }
 
     private void updateLatestPrice(MarketTick tick) {
@@ -91,7 +101,7 @@ public class MarketTickService {
             if (value != null) {
                 return Optional.of(new LatestPriceResponse(symbol, Double.parseDouble(value), "redis"));
             }
-            // Cache miss (Redis up but no value yet) — fall through to the DB.
+            // Cache miss (Redis up but no value yet, or TTL expired) — fall through to the DB.
         } catch (RuntimeException ex) {
             // Redis down/slow — fall through to the DB source of truth.
             log.warn("Redis unavailable for latest price of {} ({}); falling back to TimescaleDB",
@@ -104,8 +114,11 @@ public class MarketTickService {
     private Optional<LatestPriceResponse> latestPriceFromDatabase(String symbol) {
         return repository.findFirstBySymbolOrderByTimeDesc(symbol)
                 .map(tick -> {
-                    // Repopulate the cache off-thread; harmless no-op if Redis is down.
-                    cacheExecutor.execute(() -> writeBackToCache(symbol, tick.getPrice()));
+                    // Repopulate the cache off-thread only if the tick is still fresh; a stale
+                    // DB row must not resurrect an expired key for downstream risk readers.
+                    if (Duration.between(tick.getTime(), OffsetDateTime.now(ZoneOffset.UTC)).compareTo(latestTtl) < 0) {
+                        cacheExecutor.execute(() -> writeBackToCache(symbol, tick.getPrice()));
+                    }
                     return new LatestPriceResponse(symbol, tick.getPrice(), "timescaledb");
                 });
     }

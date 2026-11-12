@@ -42,6 +42,10 @@ management:
 marketdata:
   symbols: BTC-USD,ETH-USD
   websocket-url: wss://ws-feed.exchange.coinbase.com
+  # Staleness guard: latest:price:{symbol} expires after this many seconds without a fresh
+  # tick, so execution (pre-trade) and position (unrealized PnL) fail closed on a dead feed
+  # instead of trading on a stale quote.
+  latest-ttl-seconds: 120
   batch:
     size: 100                # flush when this many ticks buffered...
     flush-interval-ms: 1000  # ...or every second, whichever comes first

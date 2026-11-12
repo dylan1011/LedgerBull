@@ -14,12 +14,13 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
 /**
- * Reads current net position from position-service ({@code GET /api/positions/{symbol}}).
+ * Reads current net position + kill-state from position-service
+ * ({@code GET /api/positions/{symbol}}).
  *
  * <p>Reliability: config-driven connect/read timeouts, up to two retries with a short backoff,
  * ~1s in-memory cache per symbol. Never returns 0 on fetch failure — use
- * {@link NetPositionResult.Unavailable}. HTTP 404 (no row yet) is treated as net quantity 0.
- * Final failure after retries stays fail-closed at the risk layer.
+ * {@link NetPositionResult.Unavailable}. HTTP 404 (no row yet) is treated as net quantity 0 /
+ * ACTIVE. Final failure after retries stays fail-closed at the risk layer.
  *
  * <p>A circuit breaker (Resilience4j) is planned for Phase 9 — not added here.
  */
@@ -35,6 +36,9 @@ public class PositionClient {
     private static final int MAX_RETRIES = 2;
 
     private final RestClient restClient;
+    // Single-instance assumption: this cache is per-JVM and not shared/replicated. Running
+    // execution-service as more than one instance would let replicas see divergent stale reads
+    // within the 1s TTL window; a shared cache (e.g. Redis) would be needed before scaling out.
     private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
 
     public PositionClient(RiskProperties riskProperties) {
@@ -57,8 +61,8 @@ public class PositionClient {
     }
 
     /**
-     * Current net quantity for {@code symbol}, or unavailable if position-service cannot be
-     * reached after retries.
+     * Current net quantity + kill-state for {@code symbol}, or unavailable if position-service
+     * cannot be reached after retries.
      */
     public NetPositionResult getNetPosition(String symbol) {
         if (symbol == null || symbol.isBlank()) {
@@ -69,12 +73,15 @@ public class PositionClient {
         CacheEntry cached = cache.get(key);
         long now = System.currentTimeMillis();
         if (cached != null && now - cached.fetchedAtMs() < CACHE_TTL_MS) {
-            return NetPositionResult.available(cached.netQuantity());
+            return NetPositionResult.available(cached.netQuantity(), cached.killed(), cached.killReason());
         }
 
         NetPositionResult last = fetchOnce(key);
         if (last instanceof NetPositionResult.Available available) {
-            cache.put(key, new CacheEntry(available.netQuantity(), now));
+            cache.put(
+                    key,
+                    new CacheEntry(
+                            available.netQuantity(), available.killed(), available.killReason(), now));
             return last;
         }
 
@@ -89,11 +96,17 @@ public class PositionClient {
             sleepBackoff();
             last = fetchOnce(key);
             if (last instanceof NetPositionResult.Available available) {
-                cache.put(key, new CacheEntry(available.netQuantity(), System.currentTimeMillis()));
+                cache.put(
+                        key,
+                        new CacheEntry(
+                                available.netQuantity(),
+                                available.killed(),
+                                available.killReason(),
+                                System.currentTimeMillis()));
                 return last;
             }
         }
-        // Fail-closed signal for RiskEngine — do not invent a zero position.
+        // Fail-closed signal for RiskEngine — do not invent a zero position or ACTIVE kill-state.
         return last;
     }
 
@@ -115,11 +128,12 @@ public class PositionClient {
             if (body == null) {
                 return NetPositionResult.unavailable("empty response body");
             }
-            return NetPositionResult.available(body.net_quantity());
+            boolean killed = body.risk_status() != null && body.risk_status().equalsIgnoreCase("KILLED");
+            return NetPositionResult.available(body.net_quantity(), killed, body.risk_reason());
         } catch (RestClientResponseException ex) {
             if (ex.getStatusCode().value() == 404) {
-                // No position row yet → flat (known zero), not a fetch failure.
-                return NetPositionResult.available(0L);
+                // No position row yet → flat (known zero), ACTIVE kill-state.
+                return NetPositionResult.available(0L, false, "");
             }
             return NetPositionResult.unavailable("HTTP " + ex.getStatusCode().value());
         } catch (RestClientException ex) {
@@ -128,9 +142,9 @@ public class PositionClient {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record PositionBody(long net_quantity) {
+    private record PositionBody(long net_quantity, String risk_status, String risk_reason) {
     }
 
-    private record CacheEntry(long netQuantity, long fetchedAtMs) {
+    private record CacheEntry(long netQuantity, boolean killed, String killReason, long fetchedAtMs) {
     }
 }
