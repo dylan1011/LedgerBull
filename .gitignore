@@ -56,3 +56,6 @@ data/
 scripts/
 verify-*.sh
 .security-guard.sha256
+
+# Local run logs (tools/stack.sh)
+logs/
