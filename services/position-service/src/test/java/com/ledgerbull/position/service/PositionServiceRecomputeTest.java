@@ -34,7 +34,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
 /**
- * FIFO realized-PnL math, chronological replay, oversell handling, and kill-state surfacing —
+ * FIFO realized-PnL math (long and short lots), chronological replay, and kill-state surfacing —
  * the arithmetic that must never drift.
  */
 @ExtendWith(MockitoExtension.class)
@@ -140,7 +140,7 @@ class PositionServiceRecomputeTest {
     }
 
     @Test
-    void oversellIsSkippedForPnlButStillMovesNet() {
+    void oversellClosesLongThenOpensShortLot() {
         when(processedFillRepository.findAll()).thenReturn(new ArrayList<>(List.of(
                 fill(1, "BUY", 5, 10_000, 0),
                 fill(2, "SELL", 8, 12_000, 1))));
@@ -148,7 +148,79 @@ class PositionServiceRecomputeTest {
         RecomputePositionsResponse response = service.recomputePositions();
 
         assertEquals(-3L, response.positions().get(0).net_quantity());
-        assertEquals(10_000L, response.positions().get(0).realized_pnl()); // only 5 matched
+        assertEquals(10_000L, response.positions().get(0).realized_pnl()); // 5 closed × 20.00
+
+        ArgumentCaptor<List<LotEntity>> lots = ArgumentCaptor.forClass(List.class);
+        verify(lotRepository).saveAll(lots.capture());
+        assertEquals(2, lots.getValue().size());
+        LotEntity shortLot = lots.getValue().get(1);
+        assertEquals("SELL", shortLot.getSide());
+        assertEquals(3L, shortLot.getRemainingQuantity());
+        assertEquals(12_000L, shortLot.getPrice());
+    }
+
+    @Test
+    void buyCoversShortAndRealizesPnl() {
+        // SELL 4 @ 120.00 opens a short, BUY 4 @ 100.00 covers it: 4 × 20.00 = 80.00
+        when(processedFillRepository.findAll()).thenReturn(new ArrayList<>(List.of(
+                fill(1, "SELL", 4, 12_000, 0),
+                fill(2, "BUY", 4, 10_000, 1))));
+
+        RecomputePositionsResponse response = service.recomputePositions();
+
+        assertEquals(0L, response.positions().get(0).net_quantity());
+        assertEquals(8_000L, response.positions().get(0).realized_pnl());
+        assertEquals("80.00", response.positions().get(0).realized_pnl_human());
+    }
+
+    @Test
+    void shortCoveredAtHigherPriceIsALoss() {
+        when(processedFillRepository.findAll()).thenReturn(new ArrayList<>(List.of(
+                fill(1, "SELL", 2, 10_000, 0),
+                fill(2, "BUY", 2, 11_000, 1))));
+
+        RecomputePositionsResponse response = service.recomputePositions();
+
+        assertEquals(-2_000L, response.positions().get(0).realized_pnl());
+    }
+
+    @Test
+    void bigBuyFlipsShortIntoLong() {
+        // SELL 3 @ 120.00, BUY 5 @ 110.00: covers 3 (+30.00), opens long 2 @ 110.00
+        when(processedFillRepository.findAll()).thenReturn(new ArrayList<>(List.of(
+                fill(1, "SELL", 3, 12_000, 0),
+                fill(2, "BUY", 5, 11_000, 1))));
+
+        RecomputePositionsResponse response = service.recomputePositions();
+
+        assertEquals(2L, response.positions().get(0).net_quantity());
+        assertEquals(3_000L, response.positions().get(0).realized_pnl());
+        ArgumentCaptor<List<LotEntity>> lots = ArgumentCaptor.forClass(List.class);
+        verify(lotRepository).saveAll(lots.capture());
+        LotEntity longLot = lots.getValue().get(1);
+        assertEquals("BUY", longLot.getSide());
+        assertEquals(2L, longLot.getRemainingQuantity());
+        assertEquals(11_000L, longLot.getPrice());
+    }
+
+    @Test
+    void unrealizedPnlForShortLotGainsWhenPriceFalls() {
+        PositionEntity row = new PositionEntity();
+        row.setSymbol(SYM);
+        row.setNetQuantity(-2L);
+        row.setRealizedPnl(0L);
+        when(positionRepository.findBySymbol(SYM)).thenReturn(Optional.of(row));
+        when(marketPriceClient.getLatestPriceTicks(SYM)).thenReturn(Optional.of(11_000L));
+        LotEntity lot = new LotEntity();
+        lot.setSymbol(SYM);
+        lot.setSide("SELL");
+        lot.setRemainingQuantity(2L);
+        lot.setPrice(12_000L);
+        when(lotRepository.findBySymbolAndRemainingQuantityGreaterThanOrderBySequenceNoAsc(eq(SYM), eq(0L)))
+                .thenReturn(List.of(lot));
+
+        PositionSummaryResponse view = service.getPosition(SYM).orElseThrow();
+        assertEquals(2_000L, view.unrealized_pnl()); // 2 × (120.00 − 110.00)
     }
 
     @Test

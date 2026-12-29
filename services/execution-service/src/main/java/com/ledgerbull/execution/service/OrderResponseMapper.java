@@ -24,6 +24,7 @@ final class OrderResponseMapper {
                 order.getStatus(),
                 order.getCreatedAt().toString(),
                 order.getUpdatedAt().toString(),
+                order.getSource(),
                 fills.stream().map(OrderResponseMapper::toFill).toList());
     }
 

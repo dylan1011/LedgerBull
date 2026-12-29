@@ -1,4 +1,5 @@
-"""FastAPI routes for the strategy-signal service (port 8084). Routes only; logic is in service.py."""
+"""FastAPI routes for the strategy-signal service (port 8084). Routes only; logic is in service.py
+(signals) and strategy.py (the Phase 7 runner)."""
 
 from __future__ import annotations
 
@@ -12,8 +13,11 @@ from fastapi.responses import JSONResponse
 
 from .cache import SignalCache, redis_client
 from .clients.market_data import MarketDataClient
+from .clients.trading import OrderSender, PositionReader
 from .config import Settings
 from .service import SignalService
+from .store import HistoryStore
+from .strategy import StrategyRunner, override_signal
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("strategy-signal-service")
@@ -23,20 +27,36 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": code, "message": message})
 
 
-def build_service(settings: Settings) -> SignalService:
+def build_service(settings: Settings, store: HistoryStore | None = None) -> SignalService:
     market = MarketDataClient(settings.market_data_url, settings.http_timeout_seconds, settings.http_retries)
     cache = SignalCache(redis_client(settings.redis_host, settings.redis_port), settings.redis_ttl_seconds)
-    return SignalService(settings, market, cache)
+    return SignalService(settings, market, cache, store=store)
 
 
-def create_app(service: SignalService | None = None, run_scheduler: bool = True) -> FastAPI:
-    svc = service or build_service(Settings())
+def build_runner(settings: Settings, store: HistoryStore) -> StrategyRunner:
+    positions = PositionReader(settings.position_url, settings.trading_timeout_seconds)
+    orders = OrderSender(settings.execution_url, settings.trading_timeout_seconds)
+    return StrategyRunner(settings, store, positions, orders)
+
+
+def create_app(
+    service: SignalService | None = None,
+    runner: StrategyRunner | None = None,
+    run_scheduler: bool = True,
+) -> FastAPI:
+    if service is None:
+        settings = Settings()
+        store = HistoryStore(settings.db_path, settings.retention_days)
+        service = build_service(settings, store)
+        runner = runner or build_runner(settings, store)
+    svc = service
+    strat = runner
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         task = None
         if run_scheduler:
-            task = asyncio.create_task(_scheduler(svc))
+            task = asyncio.create_task(_scheduler(svc, strat))
         try:
             yield
         finally:
@@ -45,7 +65,7 @@ def create_app(service: SignalService | None = None, run_scheduler: bool = True)
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    app = FastAPI(title="LedgerBull strategy-signal-service", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="LedgerBull strategy-signal-service", version="1.1.0", lifespan=lifespan)
 
     @app.get("/health")
     def health() -> dict[str, object]:
@@ -58,6 +78,8 @@ def create_app(service: SignalService | None = None, run_scheduler: bool = True)
             "redis_reachable": svc.cache.healthy(),
             "symbols": list(svc.symbols),
             "models_trained": {s: r is not None for s, r in models.items()},
+            "history_store": svc.store is not None,
+            "strategy_enabled": bool(strat and strat.enabled),
         }
 
     @app.get("/api/signals")
@@ -82,15 +104,53 @@ def create_app(service: SignalService | None = None, run_scheduler: bool = True)
             return _error(404, "unknown_symbol", f"{sym} is not in SIGNAL_SYMBOLS")
         return svc.history(sym, limit)
 
+    # ---------- Phase 7: strategy runner ----------
+
+    @app.get("/api/strategy/status", response_model=None)
+    def strategy_status() -> dict[str, object] | JSONResponse:
+        if strat is None:
+            return _error(503, "strategy_not_configured", "no strategy runner in this process")
+        return strat.status()
+
+    @app.get("/api/strategy/decisions", response_model=None)
+    def strategy_decisions(
+        symbol: str | None = None, limit: int = Query(50, ge=1, le=500)
+    ) -> list[dict[str, object]] | JSONResponse:
+        if strat is None:
+            return _error(503, "strategy_not_configured", "no strategy runner in this process")
+        return strat.store.decisions(symbol.upper() if symbol else None, limit)
+
+    @app.post("/api/strategy/run-once", response_model=None)
+    def strategy_run_once(
+        dry_run: bool | None = None,
+        signal_override: str | None = Query(None, pattern="^(BUY|SELL|HOLD)$"),
+    ) -> list[dict[str, object]] | JSONResponse:
+        if strat is None:
+            return _error(503, "strategy_not_configured", "no strategy runner in this process")
+        effective_dry_run = (not strat.enabled) if dry_run is None else dry_run
+        if not effective_dry_run and not strat.enabled:
+            return _error(409, "strategy_disabled", "set STRATEGY_ENABLED=true to send real orders")
+        if signal_override is not None and not strat.settings.strategy_test_hooks:
+            return _error(403, "test_hooks_disabled", "signal_override needs STRATEGY_TEST_HOOKS=true")
+        if signal_override is not None:
+            now = strat.now()
+            signals = {s: override_signal(s, signal_override, now) for s in strat.settings.strategy_symbols}
+        else:
+            signals = {s: svc.score(s) for s in strat.settings.strategy_symbols}
+        return strat.run_cycle(signals, dry_run=effective_dry_run)
+
     return app
 
 
-async def _scheduler(svc: SignalService) -> None:
+async def _scheduler(svc: SignalService, runner: StrategyRunner | None) -> None:
     while True:
         try:
-            await asyncio.to_thread(svc.score_all)
+            results = await asyncio.to_thread(svc.score_all)
+            if runner is not None and runner.enabled and runner.settings.strategy_auto_run:
+                by_symbol = {r["symbol"]: r for r in results}
+                await asyncio.to_thread(runner.run_cycle, by_symbol, False)
         except Exception:  # keep the loop alive; each failure is logged
-            log.exception("scoring run failed")
+            log.exception("scoring or strategy run failed")
         await asyncio.sleep(svc.settings.score_interval_seconds)
 
 

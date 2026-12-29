@@ -46,6 +46,10 @@ public class OrderEntity {
     @Column(nullable = false, length = 20)
     private String status;
 
+    /** Who sent the order: MANUAL (a person or script) or STRATEGY (the Phase 7 runner). */
+    @Column(nullable = false, length = 16)
+    private String source = "MANUAL";
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 
@@ -136,6 +140,14 @@ public class OrderEntity {
 
     public void setRemainingQuantity(Long remainingQuantity) {
         this.remainingQuantity = remainingQuantity;
+    }
+
+    public String getSource() {
+        return source;
+    }
+
+    public void setSource(String source) {
+        this.source = source;
     }
 
     public String getStatus() {

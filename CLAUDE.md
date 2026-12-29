@@ -7,7 +7,7 @@
 - `docs/PROJECT.md` is the authoritative handoff guide. Keep it current when behaviour, ports, endpoints, migrations, or risk config change.
 - Follow the established patterns in execution-service and position-service rather than inventing new ones: fail-closed on dependency failure, integer-tick money, snake_case JSON record DTOs, Flyway `V{n}__` migrations, append-only audit tables, `@Transactional` only at atomic-unit boundaries.
 - Risk logic lives in execution-service (pre-trade) and position-service (post-trade). Do not populate the empty `risk-service/`, `alert-service/`, `position-pnl-service/` dirs without an explicit decision.
-- `strategy-signal-service/` is populated (Phase 6, Python, port 8084). It must never call execution-service or place orders; that is Phase 7. Verify with `cd services/strategy-signal-service && ruff check . && pytest -q`.
+- `strategy-signal-service/` is populated (Phases 6-7, Python, port 8084). Scoring never places orders. Only the Phase 7 runner sends orders, only through execution-service REST, only from `app/clients/trading.py`. Keep it OFF and long-only by default (`STRATEGY_ENABLED=false`, `STRATEGY_ALLOW_SHORT=false`). Verify with `cd services/strategy-signal-service && ruff check . && pytest -q`.
 - Do not weaken CI gates: Trivy stays `HIGH,CRITICAL` with `exit-code: 1`; `.trivyignore` only for dated, unfixable base-image CVEs; prefer version bumps.
 - Never commit or push unless asked. Never run `--failover` or any script that stops services unless asked.
 - Order IDs are numeric non-zero strings. Live probes against execution create real REJECTED/FILLED rows in `ledgerbull_execution`; say so when you do it.
@@ -20,7 +20,7 @@
 
 ## Open issues (as of 2026-11-12, after the Phase 5F QA pass)
 
-See the issue register in `docs/PROJECT.md` §16a. Fixed: reducing-order exemption, engine mutex, FNV WAL checksum, reset admin token, Redis price TTL, monitor transaction isolation, idempotent reset, test coverage. Still open: N+1 fill ingestion (Phase 7), plaintext gRPC (Phase 8), single-instance state (Phase 9), composite fill key, long-only lots, gitignored `scripts/`.
+See the issue register in `docs/PROJECT.md` §16a. Fixed: reducing-order exemption, engine mutex, FNV WAL checksum, reset admin token, Redis price TTL, monitor transaction isolation, idempotent reset, test coverage. Fixed in Phase 7: N+1 fill ingestion, composite fill key, long-only lots. Still open: plaintext gRPC (Phase 8), single-instance state (Phase 9), gitignored `scripts/`.
 
 ## QA gate
 

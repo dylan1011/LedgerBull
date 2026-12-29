@@ -83,30 +83,27 @@ public class PositionService {
             long quantity = fill.getFillQuantity();
             long priceTicks = fill.getFillPrice();
 
-            if (BUY.equals(side)) {
+            if (!BUY.equals(side) && !SELL.equals(side)) {
+                log.warn("Skipping fill {} with unknown taker_side: {}", fill.getSourceFillId(), takerSide);
+                continue;
+            }
+            List<LotEntity> openLots = openLotsBySymbol.computeIfAbsent(symbol, key -> new ArrayList<>());
+            // Close opposite-side lots first (FIFO); any quantity left opens a new lot on this side.
+            Match match = closeOppositeLotsFifo(openLots, side, quantity, priceTicks);
+            if (match.leftover() > 0L) {
                 LotEntity lot = new LotEntity();
                 lot.setSymbol(symbol);
-                lot.setSide(BUY);
-                lot.setOriginalQuantity(quantity);
-                lot.setRemainingQuantity(quantity);
+                lot.setSide(side);
+                lot.setOriginalQuantity(match.leftover());
+                lot.setRemainingQuantity(match.leftover());
                 lot.setPrice(priceTicks);
                 lot.setSequenceNo(nextSequenceNo++);
                 lot.setSourceFillId(fill.getSourceFillId());
                 allLots.add(lot);
-                openLotsBySymbol.computeIfAbsent(symbol, key -> new ArrayList<>()).add(lot);
-                netBySymbol.merge(symbol, quantity, Long::sum);
-                realizedBySymbol.putIfAbsent(symbol, 0L);
-            } else if (SELL.equals(side)) {
-                long sellRealized = consumeLotsFifo(
-                        openLotsBySymbol.computeIfAbsent(symbol, key -> new ArrayList<>()),
-                        symbol,
-                        quantity,
-                        priceTicks);
-                realizedBySymbol.merge(symbol, sellRealized, Long::sum);
-                netBySymbol.merge(symbol, -quantity, Long::sum);
-            } else {
-                log.warn("Skipping fill {} with unknown taker_side: {}", fill.getSourceFillId(), takerSide);
+                openLots.add(lot);
             }
+            realizedBySymbol.merge(symbol, match.realized(), Long::sum);
+            netBySymbol.merge(symbol, BUY.equals(side) ? quantity : -quantity, Long::sum);
         }
 
         lotRepository.saveAll(allLots);
@@ -142,36 +139,40 @@ public class PositionService {
         return new RecomputePositionsResponse(updated.size(), updated);
     }
 
-    /**
-     * Consumes oldest open lots first for a SELL. Returns realized PnL in ticks for matched quantity.
-     * Oversell leftover is logged and skipped (long-only — no short lots).
-     */
-    private static long consumeLotsFifo(List<LotEntity> openLots, String symbol, long qtyToSell, long sellPrice) {
-        long remainingToSell = qtyToSell;
-        long realized = 0L;
+    /** Realized PnL (ticks) from closed quantity, and the quantity left to open a new lot. */
+    record Match(long realized, long leftover) {
+    }
 
+    /**
+     * Closes open lots on the opposite side, oldest first. A BUY closes short (SELL) lots and
+     * realizes {@code (lotPrice - buyPrice) x qty}; a SELL closes long (BUY) lots and realizes
+     * {@code (sellPrice - lotPrice) x qty}. What is not closed is returned as leftover. Only one
+     * side has open quantity at a time, so a fill bigger than the open lots flips the position.
+     */
+    static Match closeOppositeLotsFifo(List<LotEntity> openLots, String side, long qty, long priceTicks) {
+        String opposite = BUY.equals(side) ? SELL : BUY;
+        long remaining = qty;
+        long realized = 0L;
         for (LotEntity lot : openLots) {
-            if (remainingToSell == 0L) {
+            if (remaining == 0L) {
                 break;
             }
             long lotRemaining = lot.getRemainingQuantity();
-            if (lotRemaining <= 0L) {
+            if (lotRemaining <= 0L || !opposite.equals(lotSide(lot))) {
                 continue;
             }
-            long take = Math.min(remainingToSell, lotRemaining);
-            long priceDiffTicks = sellPrice - lot.getPrice();
-            realized += Money.multiplyQtyPrice(take, priceDiffTicks);
+            long take = Math.min(remaining, lotRemaining);
+            long perUnit = BUY.equals(side) ? lot.getPrice() - priceTicks : priceTicks - lot.getPrice();
+            realized += Money.multiplyQtyPrice(take, perUnit);
             lot.setRemainingQuantity(lotRemaining - take);
-            remainingToSell -= take;
+            remaining -= take;
         }
+        return new Match(realized, remaining);
+    }
 
-        if (remainingToSell > 0L) {
-            log.warn(
-                    "oversell on {}: {} units had no matching lot, skipped for PnL",
-                    symbol,
-                    remainingToSell);
-        }
-        return realized;
+    /** Lots without a side were all opened by buys (long-only data before Phase 7). */
+    private static String lotSide(LotEntity lot) {
+        return SELL.equals(lot.getSide()) ? SELL : BUY;
     }
 
     public List<PositionSummaryResponse> listPositions() {
@@ -248,7 +249,10 @@ public class PositionService {
         List<LotEntity> openLots =
                 lotRepository.findBySymbolAndRemainingQuantityGreaterThanOrderBySequenceNoAsc(symbol, 0L);
         for (LotEntity lot : openLots) {
-            unrealized += Money.multiplyQtyPrice(lot.getRemainingQuantity(), currentPriceTicks - lot.getPrice());
+            long perUnit = SELL.equals(lotSide(lot))
+                    ? lot.getPrice() - currentPriceTicks // short gains when price falls
+                    : currentPriceTicks - lot.getPrice();
+            unrealized += Money.multiplyQtyPrice(lot.getRemainingQuantity(), perUnit);
         }
         return unrealized;
     }

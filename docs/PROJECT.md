@@ -88,7 +88,7 @@ Client / curl / frontend
 | Execution Postgres | 5433 | Postgres | Orders / fills |
 | Position Postgres | 5434 | Postgres | Positions / lots / risk |
 | Redis | 6379 | Redis | `latest:price:{symbol}`, `signal:latest:{symbol}` |
-| Strategy-signal | 8084 | Python | Phase 6: features + ML model → BUY/SELL/HOLD signals |
+| Strategy-signal | 8084 | Python | Phase 6: features + ML model → BUY/SELL/HOLD signals. Phase 7: strategy runner (off by default) |
 
 **Placeholders (not implemented):** `risk-service/` (risk lives in execution + position), `alert-service/`, `position-pnl-service/` (superseded by `position-service/`), `ai-sidecar/`.
 
@@ -143,7 +143,8 @@ LedgerBull/
 | 4 | Done | Position service, FIFO realized PnL, unrealized from Redis, query APIs |
 | 5 | Done | Pre-trade risk, post-trade monitor, loss-limit kill switch |
 | 6 | Done | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
-| 7–12 | Planned | Full pipeline (signals → orders), security, resilience, observability, chaos, deploy |
+| 7 | Done | Strategy runner (signal → order through execution + risk), durable signal/decision history, `source` tag, bulk fills read, fill-id keys, short lots |
+| 8–12 | Planned | Security, resilience, observability, chaos, deploy |
 
 ---
 
@@ -247,7 +248,7 @@ DB: Postgres `:5434` / `ledgerbull_position`
 ### Fill → position pipeline
 
 1. `FillIngestionScheduler` polls every 5s → `FillIngestionService.ingestFills()`
-2. Fetch fills from execution; write new rows to `processed_fills` (idempotent by `source_fill_id`)
+2. Fetch fills from execution with the bulk read `GET /api/execution/fills?after_id=&limit=` (one call per page of 500, cursor = highest `execution_fill_id` minus a 500-id overlap for late commits); write new rows to `processed_fills`, keyed `fill:{execution fill id}`. Pre-Phase 7 rows (`composite:` key) are upgraded in place on the first poll, never counted twice
 3. If `ingested > 0` → `PositionService.recomputePositions()`
 4. Recompute replays **all** fills chronologically: rebuild lots, net, realized PnL
 5. `PostTradeRiskMonitor.evaluateAfterFill(symbol, net, realizedPnl)` after each symbol save
@@ -255,9 +256,9 @@ DB: Postgres `:5434` / `ledgerbull_position`
 ### PnL rules
 
 - **Net position:** signed; BUY adds, SELL subtracts (taker side).
-- **Realized:** FIFO lots; sell consumes oldest lots; `(sell−lot)×qty` in ticks.
+- **Realized:** FIFO lots. A SELL closes the oldest long lots, `(sell−lot)×qty`; a BUY closes the oldest short lots, `(lot−buy)×qty`; in ticks.
 - **Unrealized:** read-time only from Redis latest price; **never store**; missing price → `null` (not 0).
-- Long-only: oversell leftover is logged/skipped for PnL (no short lots).
+- **Short lots (Phase 7):** selling more than you hold opens a SELL lot for the rest; a later BUY covers it and realizes PnL; a bigger BUY flips to long. Unrealized on a short lot is `(lot−current)×qty`. Lots saved before Phase 7 have side BUY.
 
 ### HTTP API (`/api/positions`)
 
@@ -291,7 +292,7 @@ DB: Postgres `:5434` / `ledgerbull_position`
 
 ## 10a. Strategy-signal service (Phase 6, Python)
 
-Path: `services/strategy-signal-service/` — FastAPI on **8084**. Signals are **information only**: this service never calls execution-service or places orders (that is Phase 7).
+Path: `services/strategy-signal-service/` — FastAPI on **8084**. Scoring is information only and never places orders; the Phase 7 runner (§10b) is the only part that sends orders, and only from `app/clients/trading.py`.
 
 ```
 market-data-service :8081  --GET /api/market-data/history/{symbol}?minutes=1440-->  strategy-signal-service :8084
@@ -306,12 +307,35 @@ market-data-service :8081  --GET /api/market-data/history/{symbol}?minutes=1440-
 - **Model:** scikit-learn `StandardScaler + LogisticRegression` predicting "price higher in 5 bars". Walk-forward split (first 80% train, last 20% holdout), retrained every 15 min. It is used **only if** holdout accuracy ≥ max(training-majority baseline, 50%) + 2 points; otherwise the rule-based baseline is used and the response says `model_used: "baseline"`. Every response carries `model_version`, `trained_at`, holdout and baseline accuracy.
 - **Signal:** `prob_up ≥ 0.60` → BUY, `≤ 0.40` → SELL, else HOLD. `confidence = |prob_up − 0.5| × 2`. `anomaly = |z| > 3`.
 - **Fail-closed:** market data unreachable, fewer than 60 bars, or newest tick older than 120 s → `status: "UNAVAILABLE"` with a `reason`. Never a made-up HOLD. HTTP client: 2 s timeout, 2 retries with backoff. Redis down → keeps serving from memory, logs WARN.
-- **API:** `GET /health`, `GET /api/signals`, `GET /api/signals/{symbol}`, `GET /api/signals/{symbol}/history?limit=1..500` (in-memory, newest first), `GET /api/signals/model`. Unknown symbol → 404 `{"error":"unknown_symbol"}`.
+- **API:** `GET /health`, `GET /api/signals`, `GET /api/signals/{symbol}`, `GET /api/signals/{symbol}/history?limit=1..500` (durable SQLite since Phase 7, newest first), `GET /api/signals/model`. Unknown symbol → 404 `{"error":"unknown_symbol"}`.
 - **Config (env):** `MARKET_DATA_URL`, `REDIS_HOST`, `REDIS_PORT`, `SIGNAL_SYMBOLS` (default `BTC-USD,ETH-USD`), `SIGNAL_*` thresholds and intervals — see `app/config.py`.
 - **Run:** `cd services/strategy-signal-service && python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt && uvicorn app.main:app_factory --factory --port 8084`
-- **Test:** `ruff check . && pytest -q` (41 tests). CI job `python-signal-service` in `lint.yml`.
+- **Test:** `ruff check . && pytest -q` (75 tests with Phase 7). CI job `python-signal-service` in `lint.yml`.
 - **Expect UNAVAILABLE for the first ~60 minutes** on a fresh TimescaleDB: the model needs 60+ one-minute bars (1440 is best). That is correct behaviour, not a bug.
-- **Known limit:** signal history is in memory only (lost on restart); durable history is Phase 7.
+- **History:** every signal is saved to SQLite (`SIGNAL_DB_PATH`, default `data/ledgerbull-signals.db`, gitignored), kept `SIGNAL_RETENTION_DAYS` (30).
+
+---
+
+## 10b. Strategy runner (Phase 7, full pipeline)
+
+```
+market-data --> signal (Phase 6) --> runner: plan() --> POST /api/execution/orders (MARKET, source=STRATEGY)
+                                       ^                     |  pre-trade RiskEngine + kill switch decide last
+                                       |                     v
+                 GET /api/positions/{symbol} <-- position-service <-- bulk fills read <-- fills
+```
+
+- **Off by default:** `STRATEGY_ENABLED=false`. Off means the timer never trades, `run-once` is a dry run, and `run-once?dry_run=false` returns 409.
+- **Long-only by default:** `STRATEGY_ALLOW_SHORT=false` → SELL only sells what is held (never below 0). `true` → may go short down to `-STRATEGY_MAX_POSITION`.
+- **Rules (`app/strategy.py` `plan()`, pure, unit-tested), in order:** signal not OK → HOLD; anomaly → HOLD; HOLD signal → HOLD; confidence < `STRATEGY_MIN_CONFIDENCE` (0.3) → HOLD; position unreadable → SKIP (fail closed); symbol KILLED → SKIP; hourly cap `STRATEGY_MAX_ORDERS_PER_HOUR` (6) → SKIP; cooldown `STRATEGY_COOLDOWN_SECONDS` (300) → SKIP; size `STRATEGY_ORDER_QUANTITY` (1) capped so net stays within `±STRATEGY_MAX_POSITION` (5) → ORDER.
+- **Order path:** always through execution-service REST, MARKET, `source: "STRATEGY"`. Order id = epoch ms × 1000 + counter (numeric, unique across restarts). A timeout retry reuses the same id, so execution's duplicate check makes it safe.
+- **Every decision is saved** (SQLite `decisions` table) with reason, signal, confidence, net before, order id and result (ACCEPTED / REJECTED with execution's reason / ERROR). Cooldown and the hourly cap read this table, so they survive restarts.
+- **Runs** right after each scoring pass (every `SIGNAL_SCORE_INTERVAL_SECONDS`) when enabled. `STRATEGY_AUTO_RUN=false` keeps it to manual `run-once` only.
+- **API (also via gateway `/api/strategy/**`):** `GET /api/strategy/status`, `GET /api/strategy/decisions?symbol=&limit=1..500`, `POST /api/strategy/run-once?dry_run=`. `signal_override=BUY|SELL|HOLD` works only with `STRATEGY_TEST_HOOKS=true` (used by `tools/verify-all.sh --pipeline`), else 403.
+- **Turn it on:** `STRATEGY_ENABLED=true tools/stack.sh restart-signal` (add `STRATEGY_ALLOW_SHORT=true` for shorts). Paper trading only: orders match on our own engine.
+- **Execution changes:** `orders.source` column (V3, default MANUAL, `source` must be MANUAL or STRATEGY → else 400); `GET /api/execution/fills?after_id=0&limit=1..1000` returns `{fills:[{id, taker_order_id, maker_order_id, symbol, price, quantity, taker_side, created_at}], next_after_id, has_more}`.
+- **Position changes:** `processed_fills.execution_fill_id` (V8, unique); bulk ingestion; short lots (see PnL rules above).
+- **Known limits:** runner is single-instance (one process owns the SQLite file); the engine is still single-symbol (BTC-USD), so `STRATEGY_SYMBOLS` defaults to BTC-USD; a MARKET order with no resting liquidity fills 0 and is recorded as ACCEPTED with `filled 0`.
 
 ---
 
@@ -463,13 +487,18 @@ Found by code review, unit tests, and live probes; verified again by `scripts/ve
 | 9a | A position already in breach at startup (or after a limit change) was never evaluated until the next fill, so no breach row / no kill trip (live: net 12014 > 10000 with zero `risk_events`). | `StartupRecompute` runs one idempotent full recompute on `ApplicationReadyEvent`. | live: POSITION_BREACH recorded on restart; `qa-full-suite.sh` §6 |
 | 9b | Restart helpers used `lsof -ti:<port>`, which also matches *clients* of that port; restarting execution killed position-service (it polls 8082). | All port lookups in `stack-up.sh` / `verify-phase5f.sh` are `-sTCP:LISTEN` scoped. | |
 
-### Still open (documented, not blocking Phase 5)
+### Fixed in Phase 7
+
+| # | Issue | Fix | Tests |
+|---|-------|-----|-------|
+| 10 | Fill ingestion was N+1 HTTP (list orders, then GET each) every poll. | Bulk `GET /api/execution/fills?after_id=&limit=` (2 DB queries per page) and an incremental cursor with a 500-id overlap. | `ExecutionFillsReadTest`, `FillIngestionServiceTest`, verify P7j |
+| 11 | Composite fill key merged two identical trades. | Key is `fill:{execution fill id}`; legacy composite rows upgraded in place, not double counted. | `ProcessedFillWriterTest`, verify P7k |
+| 12 | Lots were long-only; covering a short opened a long lot and lost the PnL. | Short (SELL) lots; BUY covers FIFO and realizes `(lot−buy)×qty`; flips handled; short unrealized. | `PositionServiceRecomputeTest` (+5) |
+
+### Still open (documented, not blocking)
 
 | # | Issue | Where | Severity | Target |
 |---|-------|-------|----------|--------|
-| 10 | Fill ingestion is N+1 HTTP (list orders, then GET each) every poll; unbounded by order history. Needs a bulk `GET /api/execution/fills?since=` endpoint. | `ExecutionClient.fetchAllFills` | Medium | Phase 7 |
-| 11 | Fill idempotency key is a composite, not execution's fill `id`; two identical fills collapse. | `FillIdempotencyKey` | Low | Phase 7 |
-| 12 | Lots are long-only; net can go negative but covering a short opens a new long lot instead of realising PnL. | `PositionService.consumeLotsFifo` | Low | Phase 7 |
 | 13 | gRPC execution→engine is plaintext; engine server has no TLS. | `GrpcClientConfig`, `server_main.cpp` | Medium | Phase 8 |
 | 14 | Risk limits duplicated in two `application.yml` files; config-server is empty and unused. | execution + position config | Low | Phase 8/12 |
 | 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Phase 9 |

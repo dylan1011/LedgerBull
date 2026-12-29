@@ -2,7 +2,8 @@
 
 Fail-closed: if market data is unreachable, too short, or stale, the result is status
 UNAVAILABLE with a reason. The service never returns a made-up HOLD.
-Signals are information only. This service never places orders (that is Phase 7).
+Scoring itself never places orders. The Phase 7 strategy runner (strategy.py) reads these
+signals and decides; it is off unless STRATEGY_ENABLED=true.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from .config import Settings
 from .features import FEATURE_NAMES, feature_matrix
 from .models import baseline
 from .models.ml import SignalModel
+from .store import HistoryStore
 
 log = logging.getLogger("strategy-signal-service")
 
@@ -48,8 +50,10 @@ class SignalService:
         cache: SignalCache,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic: Callable[[], float] = time.monotonic,
+        store: HistoryStore | None = None,
     ) -> None:
         self.settings = settings
+        self.store = store
         self.market_data = market_data
         self.cache = cache
         self._clock = clock
@@ -70,6 +74,8 @@ class SignalService:
             return None if state.latest is None else dict(state.latest)
 
     def history(self, symbol: str, limit: int) -> list[dict[str, object]]:
+        if self.store is not None:
+            return self.store.signals(symbol, limit)  # durable, newest first
         with self._lock:
             items = list(self._state[symbol].history)
         return items[-limit:][::-1]  # newest first, like market-data history
@@ -94,6 +100,11 @@ class SignalService:
             state.latest = result
             state.history.append(result)
         self.cache.put(symbol, result)
+        if self.store is not None:
+            try:
+                self.store.add_signal(result)
+            except Exception:  # history must never break scoring
+                log.exception("could not save signal history for %s", symbol)
         log.info(
             json.dumps(
                 {

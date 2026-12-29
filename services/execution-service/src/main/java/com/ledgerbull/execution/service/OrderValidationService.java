@@ -8,6 +8,9 @@ import org.springframework.stereotype.Service;
 @Service
 public class OrderValidationService {
 
+    public static final String SOURCE_MANUAL = "MANUAL";
+    public static final String SOURCE_STRATEGY = "STRATEGY";
+
     public ValidatedOrder validate(OrderRequest request) {
         if (request.order_id() == null || request.order_id().isBlank()) {
             throw new OrderValidationException("order_id is required");
@@ -55,13 +58,22 @@ public class OrderValidationService {
             }
         }
 
+        String source = SOURCE_MANUAL;
+        if (request.source() != null && !request.source().isBlank()) {
+            source = request.source().trim().toUpperCase(Locale.ROOT);
+            if (!source.equals(SOURCE_MANUAL) && !source.equals(SOURCE_STRATEGY)) {
+                throw new OrderValidationException("source must be MANUAL or STRATEGY");
+            }
+        }
+
         return new ValidatedOrder(
                 request.order_id(),
                 request.symbol().trim(),
                 side,
                 type,
                 priceTicks,
-                request.quantity());
+                request.quantity(),
+                source);
     }
 
     public void validateCancelOrderId(String orderId) {
@@ -82,6 +94,7 @@ public class OrderValidationService {
             String side,
             String type,
             long priceTicks,
-            long quantity) {
+            long quantity,
+            String source) {
     }
 }
