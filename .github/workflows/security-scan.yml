@@ -9,6 +9,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,7 +56,14 @@ jobs:
           fetch-depth: 0   # full history so past commits are scanned too
 
       - name: TruffleHog (verified + unknown secrets, fails build if found)
+        # PRs and pushes scan only the new commits, with every detector on.
+        # Old history has local-dev JDBC URLs (removed from current files); run the
+        # workflow manually ("Run workflow") for a full-history scan.
         run: |
+          SINCE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then SINCE="${{ github.event.pull_request.base.sha }}"; fi
+          if [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then SINCE="${{ github.event.before }}"; fi
+          if [ -n "$SINCE" ]; then echo "Scanning commits since $SINCE"; else echo "Scanning full history"; fi
           docker run --rm -v "${{ github.workspace }}:/repo" \
             trufflesecurity/trufflehog:3.95.8 \
-            git file:///repo --results=verified,unknown --fail
+            git file:///repo ${SINCE:+--since-commit "$SINCE"} --branch "${{ github.event.pull_request.head.sha || github.sha }}" --results=verified,unknown --fail

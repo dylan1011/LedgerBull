@@ -1,8 +1,8 @@
 # LedgerBull — Developer Handoff Guide
 
 **Audience:** a new software developer taking over or joining this codebase.  
-**Last updated:** 2026-11-12  
-**Current status:** Phases 0–5 complete and tested end to end.
+**Last updated:** 2026-12-28  
+**Current status:** Phases 0–6 complete and tested end to end (`tools/verify-all.sh`: all unit suites and live checks pass; signals fail closed when market data stops).
 
 This document is the practical handoff: what the system is, how data flows, where code lives, how to run it, how risk works, and what not to break. Deeper narrative / diagrams also live in `docs/LedgerBull.docx` and `docs/LedgerBull-Development-Story-and-Issues.docx`.
 
@@ -87,9 +87,10 @@ Client / curl / frontend
 | TimescaleDB | 5432 | Postgres | Market ticks |
 | Execution Postgres | 5433 | Postgres | Orders / fills |
 | Position Postgres | 5434 | Postgres | Positions / lots / risk |
-| Redis | 6379 | Redis | `latest:price:{symbol}` |
+| Redis | 6379 | Redis | `latest:price:{symbol}`, `signal:latest:{symbol}` |
+| Strategy-signal | 8084 | Python | Phase 6: features + ML model → BUY/SELL/HOLD signals |
 
-**Placeholders (not implemented):** `risk-service/` (risk lives in execution + position), `strategy-signal-service/`, `alert-service/`, `position-pnl-service/` (superseded by `position-service/`), `ai-sidecar/`.
+**Placeholders (not implemented):** `risk-service/` (risk lives in execution + position), `alert-service/`, `position-pnl-service/` (superseded by `position-service/`), `ai-sidecar/`.
 
 ---
 
@@ -141,7 +142,8 @@ LedgerBull/
 | 3 | Done | Order lifecycle, persistence, query/cancel, both-side fill updates |
 | 4 | Done | Position service, FIFO realized PnL, unrealized from Redis, query APIs |
 | 5 | Done | Pre-trade risk, post-trade monitor, loss-limit kill switch |
-| 6–12 | Planned | AI signals, full pipeline polish, security, resilience, observability, chaos, deploy |
+| 6 | Done | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
+| 7–12 | Planned | Full pipeline (signals → orders), security, resilience, observability, chaos, deploy |
 
 ---
 
@@ -284,6 +286,32 @@ DB: Postgres `:5434` / `ledgerbull_position`
 - WebSocket: `wss://ws-feed.exchange.coinbase.com` (TLS; do not disable verification)
 - Writes ticks to TimescaleDB; caches `latest:price:{symbol}` in Redis
 - Hardened: reconnect with backoff, Redis-down fallback to DB, batch inserts
+
+---
+
+## 10a. Strategy-signal service (Phase 6, Python)
+
+Path: `services/strategy-signal-service/` — FastAPI on **8084**. Signals are **information only**: this service never calls execution-service or places orders (that is Phase 7).
+
+```
+market-data-service :8081  --GET /api/market-data/history/{symbol}?minutes=1440-->  strategy-signal-service :8084
+                                                                                     | 1-min bars -> features -> model
+                                                                                     +--> Redis signal:latest:{symbol} (TTL 120 s)
+                                                                                     +--> GET /api/signals/... (also via gateway :8080)
+```
+
+- **Data ownership:** reads market data **only through the market-data API**, never TimescaleDB directly.
+- **Bars:** irregular ticks → 1-minute bars (last price per minute). Gaps up to 2 minutes are forward-filled; a longer gap restarts the series so features never span an outage.
+- **Features (no look-ahead, tested):** 1-bar and 5-bar log returns, EMA(8)–EMA(21) gap / price, RSI(14) (Wilder), 30-bar volatility, z-score of the last return.
+- **Model:** scikit-learn `StandardScaler + LogisticRegression` predicting "price higher in 5 bars". Walk-forward split (first 80% train, last 20% holdout), retrained every 15 min. It is used **only if** holdout accuracy ≥ max(training-majority baseline, 50%) + 2 points; otherwise the rule-based baseline is used and the response says `model_used: "baseline"`. Every response carries `model_version`, `trained_at`, holdout and baseline accuracy.
+- **Signal:** `prob_up ≥ 0.60` → BUY, `≤ 0.40` → SELL, else HOLD. `confidence = |prob_up − 0.5| × 2`. `anomaly = |z| > 3`.
+- **Fail-closed:** market data unreachable, fewer than 60 bars, or newest tick older than 120 s → `status: "UNAVAILABLE"` with a `reason`. Never a made-up HOLD. HTTP client: 2 s timeout, 2 retries with backoff. Redis down → keeps serving from memory, logs WARN.
+- **API:** `GET /health`, `GET /api/signals`, `GET /api/signals/{symbol}`, `GET /api/signals/{symbol}/history?limit=1..500` (in-memory, newest first), `GET /api/signals/model`. Unknown symbol → 404 `{"error":"unknown_symbol"}`.
+- **Config (env):** `MARKET_DATA_URL`, `REDIS_HOST`, `REDIS_PORT`, `SIGNAL_SYMBOLS` (default `BTC-USD,ETH-USD`), `SIGNAL_*` thresholds and intervals — see `app/config.py`.
+- **Run:** `cd services/strategy-signal-service && python3 -m venv venv && . venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt && uvicorn app.main:app_factory --factory --port 8084`
+- **Test:** `ruff check . && pytest -q` (41 tests). CI job `python-signal-service` in `lint.yml`.
+- **Expect UNAVAILABLE for the first ~60 minutes** on a fresh TimescaleDB: the model needs 60+ one-minute bars (1440 is best). That is correct behaviour, not a bug.
+- **Known limit:** signal history is in memory only (lost on restart); durable history is Phase 7.
 
 ---
 

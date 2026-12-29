@@ -33,3 +33,23 @@ CVE-2026-56858
 CVE-2026-56859
 CVE-2026-56860
 CVE-2026-56862
+
+# Spring Framework 6.2 / Spring Cloud 4.3 CVEs. Fixed ONLY in Spring 7.0.9 and spring-cloud-context
+# 5.0.3 (Spring Boot 4). 6.2.19 and 4.3.3 are already the latest releases in our line, so no bump
+# exists. Accepted temporarily while the Boot 4 upgrade is done in issue #2. Remove these four
+# lines in that PR. Reviewed: 2026-12-28. Review again by: 2027-01-31.
+CVE-2026-47884
+CVE-2026-47889
+CVE-2026-59282
+CVE-2026-59284
+CVE-2026-59313
+CVE-2026-47890
+
+# pebble (Go stdlib) CVEs in /usr/bin/pebble shipped inside the eclipse-temurin:21-jre base image.
+# NOT in LedgerBull code or our Java deps; fixable only by a rebuilt Temurin base. Re-scan and
+# remove when the base is bumped. Reviewed: 2026-12-28.
+CVE-2026-97044
+CVE-2026-97048
+CVE-2026-97049
+CVE-2026-97050
+CVE-2026-97053

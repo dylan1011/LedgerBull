@@ -1,0 +1,20 @@
+[project]
+name = "ledgerbull-strategy-signal-service"
+version = "1.0.0"
+description = "LedgerBull Phase 6: AI/ML signals from live market data"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101", "S311"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

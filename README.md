@@ -1,6 +1,6 @@
 # LedgerBull
 
-**LedgerBull** is a real-time trading and risk platform. It takes in live market data, checks and matches orders with a fast engine, tracks each order from start to finish, and works out your positions and profit or loss. Later phases will add risk checks. It is built as separate small services in C++, Java, and (later) Python.
+**LedgerBull** is a real-time trading and risk platform. It takes in live market data, checks and matches orders with a fast engine, tracks each order from start to finish, and works out your positions and profit or loss. Later phases will add risk checks. It is built as separate small services in C++, Java, and Python.
 
 > **Scope note:** This is a demo platform built on free tools. It uses real market data and a real matching engine, but it does **not** place real trades (real trades need a broker license). The goal is to show good engineering and the real shape of a trading system.
 
@@ -18,7 +18,7 @@
 | 3 | Order lifecycle — state machine, saving, query and cancel | ✅ Done |
 | 4 | Positions and profit (net position, FIFO realized PnL, live unrealized PnL, query endpoints) | ✅ Done |
 | 5 | Risk engine — pre-trade checks (5A/5B), post-trade monitor (5E), loss-limit kill switch (5F) | ✅ Done |
-| 6 | AI/ML signals (Python) | ⬜ Planned |
+| 6 | AI/ML signals (Python) | ✅ Done |
 | 7 | Full pipeline (data → decision → execution → risk) | ⬜ Planned |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ⬜ Planned |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ⬜ Planned |
@@ -44,7 +44,7 @@ Full documents live in the [`docs/`](docs/) folder:
 **Languages and frameworks**
 - **C++17** — the matching engine core (fast, no garbage collector on the hot path).
 - **Java 21 + Spring Boot 3.x** — the web services (execution, positions, market data, gateway).
-- **Python** — planned later for AI/ML signals and risk.
+- **Python** — the Phase 6 strategy-signal service (FastAPI, NumPy, scikit-learn). More Python (risk, strategies) is planned for later phases.
 
 **Data**
 - **PostgreSQL 16** — saves orders and fills; a separate database saves positions and lots.
@@ -130,6 +130,12 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - **Loss-limit kill switch (5F)**: a per-symbol `symbol_risk_status` row (ACTIVE/KILLED) trips automatically when realized loss breaches the configured limit; execution's pre-trade check reads this and blocks the halted symbol. Clears **only** via a deliberate manual `POST /api/positions/{symbol}/risk/reset` call (`{"confirm": true}`) — there is no automatic recovery when losses improve.
 - Risk logic for both pre-trade and post-trade lives directly in `execution-service` and `position-service` rather than a separate `risk-service` — see the repository-layout note below.
 
+**Phase 6 — AI/ML signals (Python).**
+- New `strategy-signal-service` (FastAPI, port 8084) reads recent prices through the market-data API, builds 1-minute bars and features (returns, moving-average gap, RSI, volatility, z-score), and scores each symbol with a logistic-regression model trained walk-forward on the last day of data.
+- The model is only used when it clearly beats a simple baseline on held-out data; otherwise the rule-based baseline is used, and every response says which one and shows the accuracy numbers.
+- Fail-closed: if market data is missing, too short or stale, the signal is `UNAVAILABLE` with a reason, never a made-up HOLD. The latest signal is also cached in Redis at `signal:latest:{symbol}`.
+- Signals are information only. Turning signals into orders is Phase 7.
+
 ---
 
 ## Architecture (matching engine)
@@ -180,7 +186,7 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   ├── risk-service/              # empty placeholder — risk logic actually
 │   │                              #   lives in execution-service (pre-trade)
 │   │                              #   and position-service (post-trade)
-│   ├── strategy-signal-service/   # signals + Python           [planned]
+│   ├── strategy-signal-service/   # Phase 6 signals, Python     [built]
 │   └── alert-service/             # alerts                     [planned]
 ├── frontend/                      # Next.js dashboard          [scaffolded]
 ├── .trivyignore                   # documented CVE suppressions

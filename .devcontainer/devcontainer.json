@@ -1,0 +1,16 @@
+{
+  "name": "LedgerBull",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/java:1": { "version": "21", "installMaven": "true", "jdkDistro": "tem" },
+    "ghcr.io/devcontainers/features/python:1": { "version": "3.13" },
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "hostRequirements": { "cpus": 4, "memory": "16gb" },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "forwardPorts": [8080, 8081, 8082, 8083, 8084, 8761],
+  "portsAttributes": {
+    "8080": { "label": "api-gateway" },
+    "8084": { "label": "strategy-signal-service" }
+  }
+}

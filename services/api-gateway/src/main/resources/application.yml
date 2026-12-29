@@ -20,6 +20,11 @@ spring:
               uri: lb://position-service
               predicates:
                 - Path=/api/positions/**
+            # Phase 6: Python service, not registered in Eureka, so it is routed by URL.
+            - id: strategy-signal-service
+              uri: ${SIGNAL_SERVICE_URL:http://localhost:8084}
+              predicates:
+                - Path=/api/signals/**
 eureka:
   client:
     service-url:

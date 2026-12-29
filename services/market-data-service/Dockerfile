@@ -10,6 +10,8 @@ RUN mvn -q -B -DskipTests package
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /app/target/*.jar app.jar
+# Pull patched OS packages (glibc, shadow) on top of the base image.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
 # Run as a non-root user to reduce container-escape blast radius (Trivy DS-0002).
 RUN useradd -r -u 1001 -g root appuser && chown -R appuser:root /app
 USER appuser

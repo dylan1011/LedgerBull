@@ -56,3 +56,9 @@ data/
 scripts/
 verify-*.sh
 .security-guard.sha256
+
+# Local run logs (tools/stack.sh)
+logs/
+
+# Committed Phase 0-6 acceptance script (local scripts/ stay ignored)
+!tools/verify-all.sh
