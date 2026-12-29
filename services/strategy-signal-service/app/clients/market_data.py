@@ -7,6 +7,7 @@ MarketDataUnavailable so the caller can fail closed.
 
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,8 +15,12 @@ from datetime import datetime
 
 import httpx
 
+from ..resilience import CircuitBreaker
+
 
 class MarketDataUnavailable(Exception):
+    outage: bool = False  # True only when market-data did not answer (counts for the breaker)
+
     """Market data could not be read. The caller must not invent a signal."""
 
 
@@ -42,15 +47,38 @@ class MarketDataClient:
         retries: int = 2,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        breaker: CircuitBreaker | None = None,
+        rand: Callable[[], float] = random.random,
     ) -> None:
         self._client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=transport)
         self._retries = max(0, retries)
         self._sleep = sleep
+        self._rand = rand
+        # Phase 9: fail fast while market-data is down; signals turn UNAVAILABLE at once.
+        self.breaker = breaker or CircuitBreaker("market-data")
 
     def close(self) -> None:
         self._client.close()
 
     def _get(self, path: str, params: dict[str, object] | None = None) -> object:
+        if not self.breaker.allow():
+            raise MarketDataUnavailable("market-data circuit open (failing fast)")
+        try:
+            result = self._get_with_retries(path, params)
+        except MarketDataUnavailable as exc:
+            if getattr(exc, "outage", False):
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()  # it answered; the answer was just not usable
+            raise
+        self.breaker.record_success()
+        return result
+
+    def _backoff(self, attempt: int) -> float:
+        # Exponential backoff with jitter (50-100% of the step), so many callers do not retry in step.
+        return 0.2 * (2**attempt) * (0.5 + self._rand() / 2)
+
+    def _get_with_retries(self, path: str, params: dict[str, object] | None) -> object:
         last_error: str = "unknown error"
         for attempt in range(self._retries + 1):
             try:
@@ -70,8 +98,10 @@ class MarketDataClient:
                     except ValueError as exc:
                         raise MarketDataUnavailable("market-data returned invalid JSON") from exc
             if attempt < self._retries:
-                self._sleep(0.2 * (2**attempt))
-        raise MarketDataUnavailable(f"market-data unreachable after {self._retries + 1} tries ({last_error})")
+                self._sleep(self._backoff(attempt))
+        exc = MarketDataUnavailable(f"market-data unreachable after {self._retries + 1} tries ({last_error})")
+        exc.outage = True
+        raise exc
 
     def history(self, symbol: str, minutes: int) -> list[Tick]:
         payload = self._get(f"/api/market-data/history/{symbol}", params={"minutes": minutes})

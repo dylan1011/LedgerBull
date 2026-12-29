@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-8, end to end.
+# LedgerBull acceptance check, Phases 0-9, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
 #   tools/verify-all.sh --skip-build   live checks only (skip Maven / CMake / pytest)
 #   tools/verify-all.sh --disruptive   also stop market-data briefly to prove signals fail closed
+#   tools/verify-all.sh --resilience   Phase 9 failure drills (5-7 min): crashes and stops the engine,
+#                                      position, execution, auth, signal and Redis one at a time,
+#                                      checks fail-fast / fail-closed / clean 503s, then recovery
 #   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
 #                                      restarts the signal service with the runner ON (test hooks),
 #                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
@@ -20,8 +23,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0
-for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; esac; done
+STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0
+for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; esac; done
 
 # Secrets are loaded only for the live checks (below), never for the unit suites: an exported
 # INTERNAL_SERVICE_TOKEN would turn the token check on inside the Spring/pytest test runs.
@@ -63,10 +66,14 @@ check S13 "no certs or keys tracked" bash -c '! git ls-files 2>/dev/null | grep 
 check S14 "certs/ is gitignored"    bash -c 'git check-ignore -q certs/dev-secrets.env'
 check S15 "gateway HTTPS by default" grep -q 'enabled: ${GATEWAY_TLS_ENABLED:true}' services/api-gateway/src/main/resources/application.yml
 check S16 "stack runs engine mTLS"  grep -q 'ENGINE_TLS_ENABLED=true' tools/stack.sh
+check S17 "circuit breakers in 3 Java services" bash -c 'for s in execution-service position-service api-gateway; do grep -q resilience4j-circuitbreaker services/$s/pom.xml || exit 1; done'
+check S18 "engine runs under the supervisor" grep -q 'tools/supervise.sh engine' tools/stack.sh
+check S19 "engine gRPC calls have a deadline" grep -q 'withDeadlineAfter' services/execution-service/src/main/java/com/ledgerbull/execution/client/MatchingEngineClient.java
+check S20 "failure drills present" test -f tools/resilience-drills.sh
 check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
-  echo "== Unit suites (Phases 0-8) =="
+  echo "== Unit suites (Phases 0-9) =="
   for svc in eureka-server config-server api-gateway market-data-service execution-service position-service auth-service; do
     echo "   running $svc tests..."
     check "U-$svc" "mvn test" mvn -B -ntp -q -f "services/$svc/pom.xml" test
@@ -212,6 +219,12 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
     check P7q "runner OFF again" bash -c "curl -sf localhost:8084/api/strategy/status | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"test_hooks\"] is False'"
   elif [[ $PIPELINE == 1 ]]; then
     rec "P7l-q pipeline" SKIP "no live price"
+  fi
+
+  # Phase 9: failure drills (break one thing at a time, check degrade + recover)
+  if [[ $RESIL == 1 ]]; then
+    # shellcheck disable=SC1091
+    source tools/resilience-drills.sh
   fi
 fi
 

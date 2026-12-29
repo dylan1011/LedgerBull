@@ -13,9 +13,16 @@ public class ExecutionExceptionHandler {
         return ResponseEntity.badRequest().body(new ErrorResponse(ex.getMessage()));
     }
 
+    /** Phase 9: deadline passed, outcome unknown. 504 so callers do not blindly resend. */
+    @ExceptionHandler(EngineTimeoutException.class)
+    public ResponseEntity<ErrorResponse> handleEngineTimeout(EngineTimeoutException ex) {
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(new ErrorResponse(ex.getMessage()));
+    }
+
     @ExceptionHandler(EngineUnavailableException.class)
     public ResponseEntity<ErrorResponse> handleEngineUnavailable(EngineUnavailableException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", "10")
                 .body(new ErrorResponse(ex.getMessage()));
     }
 

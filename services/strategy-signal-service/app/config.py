@@ -111,6 +111,9 @@ class Settings:
     # Phase 8: shared token. Sent on calls to execution/position, and required on our own /api/**
     # (the gateway adds it). Empty = check off (unit tests, old local setups).
     internal_token: str = field(default_factory=lambda: _env_str("INTERNAL_SERVICE_TOKEN", ""))
+    # Phase 9: circuit breakers on outbound calls (market-data, position, execution).
+    circuit_failure_threshold: int = field(default_factory=lambda: _env_int("CIRCUIT_FAILURE_THRESHOLD", 5))
+    circuit_open_seconds: float = field(default_factory=lambda: _env_float("CIRCUIT_OPEN_SECONDS", 10.0))
     trading_timeout_seconds: float = field(default_factory=lambda: _env_float("TRADING_TIMEOUT_SECONDS", 3.0))
 
     def __post_init__(self) -> None:

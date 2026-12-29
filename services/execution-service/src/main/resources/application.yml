@@ -26,6 +26,9 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      # Phase 9: fail fast when Redis is down (the default would wait up to 60 s per call).
+      timeout: 500ms
+      connect-timeout: 500ms
 eureka:
   client:
     service-url:
@@ -35,6 +38,13 @@ management:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      # Phase 9: show breaker states (matchingEngine, positionService) and enable probes
+      # /actuator/health/liveness and /actuator/health/readiness.
+      show-details: always
+      probes:
+        enabled: true
   health:
     redis:
       enabled: false
@@ -51,6 +61,23 @@ matching-engine:
 
 # Phase 5 risk limits (pre-trade checks enforced in RiskEngine).
 ledgerbull:
+  # Phase 9: deadlines and circuit breakers. Breaker: after >= minimum-calls, if failure-rate-percent
+  # of the last window-size calls failed, OPEN for open-seconds (fail fast), then HALF_OPEN trial calls.
+  resilience:
+    engine-deadline-ms: ${ENGINE_DEADLINE_MS:2000}
+    unknown-check-ms: ${UNKNOWN_ORDER_CHECK_MS:10000}
+    engine:
+      window-size: 10
+      minimum-calls: 5
+      failure-rate-percent: 50
+      open-seconds: ${ENGINE_BREAKER_OPEN_SECONDS:10}
+      half-open-calls: 2
+    position:
+      window-size: 10
+      minimum-calls: 5
+      failure-rate-percent: 50
+      open-seconds: ${POSITION_BREAKER_OPEN_SECONDS:10}
+      half-open-calls: 2
   # Phase 8: shared token every caller of /api/** must send (header X-Internal-Token).
   security:
     internal-token: ${INTERNAL_SERVICE_TOKEN:}

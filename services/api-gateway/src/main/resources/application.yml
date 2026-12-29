@@ -42,6 +42,15 @@ spring:
               uri: ${AUTH_SERVICE_URL:http://localhost:8085}
               predicates:
                 - Path=/api/auth/**
+      # Phase 9: do not hang on a stuck backend.
+      mvc:
+        http-client:
+          connect-timeout: 2s
+          read-timeout: 15s
+  http:
+    client:
+      connect-timeout: 2s
+      read-timeout: 15s
 eureka:
   client:
     service-url:
@@ -52,6 +61,13 @@ ledgerbull:
     jwt-secret: ${JWT_SECRET:}
     # Sent to every backend as X-Internal-Token.
     internal-token: ${INTERNAL_SERVICE_TOKEN:}
+  # Phase 9: per-backend circuit breakers at the gateway (BackendGuardFilter).
+  resilience:
+    backend:
+      window-size: 10
+      minimum-calls: 5
+      failure-rate-percent: 50
+      open-seconds: ${GATEWAY_BREAKER_OPEN_SECONDS:10}
   ratelimit:
     enabled: ${RATE_LIMIT_ENABLED:true}
     orders-per-minute: ${RATE_LIMIT_ORDERS_PER_MINUTE:30}
