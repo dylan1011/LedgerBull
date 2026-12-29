@@ -2,7 +2,7 @@
 
 **Audience:** a new software developer taking over or joining this codebase.  
 **Last updated:** 2026-12-28  
-**Current status:** Phases 0–5 complete and tested end to end. Phase 6 (AI/ML signals) built and unit-tested; full-stack check with `tools/verify-all.sh` pending.
+**Current status:** Phases 0–6 complete and tested end to end (`tools/verify-all.sh`: all unit suites and live checks pass; signals fail closed when market data stops).
 
 This document is the practical handoff: what the system is, how data flows, where code lives, how to run it, how risk works, and what not to break. Deeper narrative / diagrams also live in `docs/LedgerBull.docx` and `docs/LedgerBull-Development-Story-and-Issues.docx`.
 
@@ -142,7 +142,7 @@ LedgerBull/
 | 3 | Done | Order lifecycle, persistence, query/cancel, both-side fill updates |
 | 4 | Done | Position service, FIFO realized PnL, unrealized from Redis, query APIs |
 | 5 | Done | Pre-trade risk, post-trade monitor, loss-limit kill switch |
-| 6 | Built (full-stack check pending) | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
+| 6 | Done | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
 | 7–12 | Planned | Full pipeline (signals → orders), security, resilience, observability, chaos, deploy |
 
 ---

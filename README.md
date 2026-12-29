@@ -18,7 +18,7 @@
 | 3 | Order lifecycle — state machine, saving, query and cancel | ✅ Done |
 | 4 | Positions and profit (net position, FIFO realized PnL, live unrealized PnL, query endpoints) | ✅ Done |
 | 5 | Risk engine — pre-trade checks (5A/5B), post-trade monitor (5E), loss-limit kill switch (5F) | ✅ Done |
-| 6 | AI/ML signals (Python) | 🟡 Built and unit-tested, full-stack check pending |
+| 6 | AI/ML signals (Python) | ✅ Done |
 | 7 | Full pipeline (data → decision → execution → risk) | ⬜ Planned |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ⬜ Planned |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ⬜ Planned |
