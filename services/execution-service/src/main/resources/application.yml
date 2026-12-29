@@ -41,9 +41,19 @@ management:
 matching-engine:
   host: ${MATCHING_ENGINE_HOST:localhost}
   port: ${MATCHING_ENGINE_PORT:50051}
+  # Phase 8: mutual TLS to the engine. tools/stack.sh turns this on with certs from
+  # tools/gen-dev-certs.sh. Off only for unit tests and the old plaintext integration test.
+  tls:
+    enabled: ${ENGINE_TLS_ENABLED:false}
+    cert: ${ENGINE_TLS_CLIENT_CERT:}
+    key: ${ENGINE_TLS_CLIENT_KEY:}
+    ca: ${ENGINE_TLS_CA:}
 
 # Phase 5 risk limits (pre-trade checks enforced in RiskEngine).
 ledgerbull:
+  # Phase 8: shared token every caller of /api/** must send (header X-Internal-Token).
+  security:
+    internal-token: ${INTERNAL_SERVICE_TOKEN:}
   risk:
     max-order-quantity: 1000
     max-net-position-per-symbol: 10000

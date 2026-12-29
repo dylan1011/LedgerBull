@@ -1,0 +1,32 @@
+server:
+  port: 8085
+spring:
+  application:
+    name: auth-service
+  datasource:
+    # Own database ledgerbull_auth (created by tools/stack.sh on the execution Postgres server).
+    url: jdbc:postgresql://${AUTH_DB_HOST:localhost}:${AUTH_DB_PORT:5433}/${AUTH_DB_NAME:ledgerbull_auth}
+    username: ${AUTH_DB_USER:ledgerbull}
+    password: ${AUTH_DB_PASSWORD:ledgerbull}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+ledgerbull:
+  auth:
+    jwt-secret: ${JWT_SECRET:}
+    issuer: ledgerbull-auth
+    token-ttl-minutes: ${JWT_TTL_MINUTES:60}
+    admin-username: ${LEDGERBULL_ADMIN_USERNAME:admin}
+    admin-password: ${LEDGERBULL_ADMIN_PASSWORD:}
+    allow-registration: ${AUTH_ALLOW_REGISTRATION:true}
+  security:
+    internal-token: ${INTERNAL_SERVICE_TOKEN:}

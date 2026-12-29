@@ -20,7 +20,7 @@
 | 5 | Risk engine — pre-trade checks (5A/5B), post-trade monitor (5E), loss-limit kill switch (5F) | ✅ Done |
 | 6 | AI/ML signals (Python) | ✅ Done |
 | 7 | Full pipeline (data → decision → execution → risk) | ✅ Done |
-| 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ⬜ Planned |
+| 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ✅ Done |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ⬜ Planned |
 | 10 | Observability (metrics, tracing, logs, alerts) | ⬜ Planned |
 | 11 | Chaos / resilience testing | ⬜ Planned |
@@ -144,6 +144,13 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - Every decision (HOLD, SKIP, ORDER, DRY_RUN) is saved with its reason, and every signal is saved too. Both survive restarts (SQLite). Orders carry `source: STRATEGY` (manual orders are `MANUAL`).
 - Position-service fixes that came with it: one bulk read of trade records instead of one call per order, trade records keyed by execution's own fill id (identical trades no longer merge), and short lots with correct realized PnL when a short is covered.
 
+**Phase 8 — Security hardening.**
+- **Sign-in:** new `auth-service` (port 8085, own database `ledgerbull_auth`) stores users with BCrypt password hashes and issues short-lived signed tokens (JWT, HS256, 60 minutes). Self sign-up gives the TRADER role; the ADMIN user comes only from env vars.
+- **Gateway checks every request:** no token, a bad signature, the wrong issuer or an expired token gets 401. Admin-only actions (clear a kill switch, rebuild positions, force a strategy run) get 403 for traders.
+- **HTTPS on the gateway (port 8080)** and **mutual TLS between execution-service and the C++ matching engine**: the engine only accepts a client that shows a certificate signed by our CA. `tools/gen-dev-certs.sh` makes the dev CA, the certs and random dev secrets in `certs/` (gitignored).
+- **Rate limits per user in Redis:** 30 orders/minute, 300 other calls/minute, 10 sign-in attempts/minute per IP. Over the limit returns 429 with `Retry-After`.
+- **Backends only trust the gateway:** execution, position, signal and auth services reject `/api` calls without the internal service token. The gateway strips any identity headers a client sends and adds its own (`X-Auth-User`, `X-Auth-Roles`).
+
 ---
 
 ## Architecture (matching engine)
@@ -263,6 +270,6 @@ curl http://localhost:8083/api/positions
 ## Design notes and honest scope
 
 - **Real data, simulated execution.** Crypto uses live real-time data; equities (later) will use free delayed data as a simulation. No real trades are placed — that needs a broker license and is out of scope.
-- **Left for later phases on purpose:** TLS/mTLS + auth + rate limiting (Phase 8); circuit breakers + failover (Phase 9); observability (Phase 10); backups (Phase 12).
+- **Left for later phases on purpose:** circuit breakers + failover (Phase 9); observability (Phase 10); backups (Phase 12). Dev certificates are self-signed by a local CA; a real deployment would use a real CA and a secret manager.
 - **Known limits (free single-VM setup):** the matching engine is single-threaded for now; there is no true high-availability failover (that needs paid multi-node infra); exchange-grade microsecond latency is not a goal on shared free infra. These are clear, on-purpose trade-offs, not mistakes.
 - **Single-instance assumption in risk state:** `execution-service`'s `PositionClient` position cache, `position-service`'s `PostTradeRiskMonitor` breach-dedup maps, and its `FillIngestionScheduler` poller all hold per-JVM in-memory state with no cross-instance sharing or leader election. Each is safe as a single instance (the normal deployment here) but would need a shared cache and/or leader election before running either service as more than one replica.

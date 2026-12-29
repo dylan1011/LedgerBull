@@ -36,6 +36,9 @@ management:
 
 # Phase 5E post-trade limits (same names/semantics as execution-service ledgerbull.risk).
 ledgerbull:
+  # Phase 8: shared token every caller of /api/** must send (header X-Internal-Token).
+  security:
+    internal-token: ${INTERNAL_SERVICE_TOKEN:}
   risk:
     max-net-position-per-symbol: 10000
     max-realized-loss-usd: 50000

@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# LedgerBull: start / stop / check the whole stack (Phases 0-7) on Linux or a GitHub Codespace.
+# LedgerBull: start / stop / check the whole stack (Phases 0-8) on Linux or a GitHub Codespace.
 # The original scripts/stack-up.sh is gitignored and lives only on the author's Mac; this is the
 # committed equivalent for fresh machines.
 #
 #   tools/stack.sh up        build what is missing, then start everything in order
 #   tools/stack.sh status    show which ports answer
 #   tools/stack.sh down      stop the apps (keeps Docker volumes)
-#   tools/stack.sh logs NAME tail one log (engine, eureka, execution, position, gateway, signal)
+#   tools/stack.sh logs NAME tail one log (engine, eureka, execution, position, auth, gateway, signal)
 #   tools/stack.sh restart-signal   restart only the Python service (picks up STRATEGY_* env)
 #
 # The strategy runner is OFF by default. To let it trade (paper orders through execution):
 #   STRATEGY_ENABLED=true tools/stack.sh restart-signal
 # Add STRATEGY_ALLOW_SHORT=true to allow short positions (default is long-only).
+#
+# Phase 8: certs and dev secrets are made by tools/gen-dev-certs.sh into certs/ (gitignored)
+# and loaded here. Engine <-> execution uses mTLS, the gateway serves HTTPS on 8080, every
+# /api call needs a JWT at the gateway, and backends need the internal service token.
+# Sign in:  curl --cacert certs/ca.crt https://localhost:8080/api/auth/login \
+#             -H 'Content-Type: application/json' -d '{"username":"admin","password":"<see certs/dev-secrets.env>"}'
 #
 # Startup order matters (docs/PROJECT.md §13): databases -> engine -> execution -> position.
 set -euo pipefail
@@ -58,11 +64,31 @@ build_java() {
 
 build_engine() {
   local b=services/matching-engine/build
-  if [[ ! -x "$b/matching_engine_server" || "${REBUILD:-0}" == 1 ]]; then
-    say "Building matching engine (C++ + gRPC)"
-    cmake -S services/matching-engine -B "$b" -DCMAKE_BUILD_TYPE=Release >/dev/null
-    cmake --build "$b" -j"$(nproc)"
-  fi
+  # Always run the build: CMake only recompiles what changed, so this is fast when up to date
+  # and never leaves an old binary running after a code change.
+  say "Building matching engine (C++ + gRPC, incremental)"
+  cmake -S services/matching-engine -B "$b" -DCMAKE_BUILD_TYPE=Release >/dev/null
+  cmake --build "$b" -j"$(nproc)" >/dev/null
+}
+
+load_secrets() {
+  tools/gen-dev-certs.sh >/dev/null
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT/certs/dev-secrets.env"
+  set +a
+  export GATEWAY_KEYSTORE="file:$ROOT/certs/gateway.p12"
+  export ENGINE_TLS_ENABLED=true ENGINE_TLS_CA="$ROOT/certs/ca.crt" \
+         ENGINE_TLS_CLIENT_CERT="$ROOT/certs/execution-client.crt" ENGINE_TLS_CLIENT_KEY="$ROOT/certs/execution-client.key"
+}
+
+wait_https() { # name url seconds
+  local name=$1 url=$2 secs=${3:-180}
+  for _ in $(seq "$secs"); do
+    if curl -s -o /dev/null --cacert "$ROOT/certs/ca.crt" "$url"; then ok "$name answering on $url"; return 0; fi
+    sleep 1
+  done
+  bad "$name did not answer on $url in ${secs}s (see logs/$name.log)"; return 1
 }
 
 build_signal() {
@@ -75,7 +101,8 @@ build_signal() {
 }
 
 up() {
-  say "1/7 Databases + Redis + market-data (Docker)"
+  load_secrets
+  say "1/8 Databases + Redis + market-data (Docker)"
   (cd infra && docker compose up -d --build)
   wait_port timescaledb 5432 120; wait_port execution-postgres 5433 120; wait_port position-postgres 5434 120
   wait_port redis 6379 60
@@ -86,34 +113,46 @@ up() {
     < services/market-data-service/src/main/resources/db/schema.sql >/dev/null && ok "market_ticks schema loaded"
   docker restart ledgerbull-market-data-service >/dev/null
   wait_port market-data 8081 240
+  # Phase 8: auth-service has its own database on the execution Postgres server.
+  docker exec ledgerbull-postgres psql -U ledgerbull -d postgres -tAc \
+    "select 1 from pg_database where datname='ledgerbull_auth'" | grep -q 1 \
+    || docker exec ledgerbull-postgres psql -q -U ledgerbull -d postgres -c "create database ledgerbull_auth" \
+    && ok "database ledgerbull_auth ready"
 
-  say "2/7 Matching engine"
+  say "2/8 Matching engine (mTLS)"
   build_engine
   start_bg engine env LEDGERBULL_ENGINE_LOG_PATH="$ROOT/data/engine-events.log" \
+    LEDGERBULL_ENGINE_TLS_CERT="$ROOT/certs/engine.crt" LEDGERBULL_ENGINE_TLS_KEY="$ROOT/certs/engine.key" \
+    LEDGERBULL_ENGINE_TLS_CA="$ROOT/certs/ca.crt" \
     services/matching-engine/build/matching_engine_server
   wait_port engine 50051 30
 
-  say "3/7 Eureka"
+  say "3/8 Eureka"
   build_java eureka-server
   start_bg eureka java -jar "$(jar_of eureka-server)"
   wait_port eureka 8761 120
 
-  say "4/7 Execution service"
+  say "4/8 Execution service"
   build_java execution-service
   start_bg execution java -jar "$(jar_of execution-service)"
   wait_port execution 8082 180
 
-  say "5/7 Position service"
+  say "5/8 Position service"
   build_java position-service
   start_bg position java -jar "$(jar_of position-service)"
   wait_port position 8083 180
 
-  say "6/7 API gateway"
+  say "6/8 Auth service (users, JWT)"
+  build_java auth-service
+  start_bg auth java -jar "$(jar_of auth-service)"
+  wait_port auth 8085 180
+
+  say "7/8 API gateway (HTTPS, JWT, rate limits)"
   build_java api-gateway
   start_bg gateway java -jar "$(jar_of api-gateway)"
-  wait_port gateway 8080 180
+  wait_https gateway https://localhost:8080/api/auth/login 180
 
-  say "7/7 Strategy-signal service + strategy runner (Phases 6-7)"
+  say "8/8 Strategy-signal service + strategy runner (Phases 6-7)"
   build_signal
   start_signal
 
@@ -128,6 +167,7 @@ start_signal() {
 }
 
 restart_signal() {
+  load_secrets
   if [[ -f "$LOGS/signal.pid" ]]; then kill "$(cat "$LOGS/signal.pid")" 2>/dev/null || true; rm -f "$LOGS/signal.pid"; fi
   for _ in $(seq 20); do (echo >/dev/tcp/127.0.0.1/8084) 2>/dev/null || break; sleep 0.5; done
   build_signal
@@ -136,14 +176,14 @@ restart_signal() {
 
 status() {
   for pair in timescaledb:5432 execution-postgres:5433 position-postgres:5434 redis:6379 market-data:8081 \
-              engine:50051 eureka:8761 execution:8082 position:8083 gateway:8080 signal:8084; do
+              engine:50051 eureka:8761 execution:8082 position:8083 auth:8085 gateway:8080 signal:8084; do
     local n=${pair%%:*} p=${pair##*:}
     if (echo >"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then ok "$n :$p"; else bad "$n :$p"; fi
   done
 }
 
 down() {
-  for n in signal gateway position execution eureka engine; do
+  for n in signal gateway auth position execution eureka engine; do
     if [[ -f "$LOGS/$n.pid" ]]; then kill "$(cat "$LOGS/$n.pid")" 2>/dev/null || true; rm -f "$LOGS/$n.pid"; ok "stopped $n"; fi
   done
   (cd infra && docker compose stop) && ok "docker services stopped (volumes kept)"

@@ -19,7 +19,7 @@ jobs:
     name: Trivy (image + filesystem)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build market-data-service image
         run: docker build --no-cache --pull -t ledgerbull/market-data-service:ci services/market-data-service
@@ -51,7 +51,7 @@ jobs:
     name: TruffleHog secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0   # full history so past commits are scanned too
 
