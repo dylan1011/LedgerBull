@@ -1,5 +1,6 @@
 package com.ledgerbull.execution.client;
 
+import com.ledgerbull.execution.config.InternalTokenFilter;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.ledgerbull.execution.config.RiskProperties;
 import java.time.Duration;
@@ -7,6 +8,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -41,7 +43,10 @@ public class PositionClient {
     // within the 1s TTL window; a shared cache (e.g. Redis) would be needed before scaling out.
     private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
 
-    public PositionClient(RiskProperties riskProperties) {
+    public PositionClient(
+            RiskProperties riskProperties,
+            @Value("${ledgerbull.security.internal-token:}")
+                    String internalToken) {
         Duration connectTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceConnectTimeoutMs()));
         Duration readTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceReadTimeoutMs()));
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
@@ -50,6 +55,8 @@ public class PositionClient {
         this.restClient = RestClient.builder()
                 .baseUrl(riskProperties.positionServiceBaseUrl())
                 .requestFactory(requestFactory)
+                .defaultHeader(InternalTokenFilter.HEADER,
+                        internalToken == null ? "" : internalToken)
                 .build();
         log.info(
                 "PositionClient timeouts: connect={}ms read={}ms (retries={}, backoff={}ms, cache={}ms)",

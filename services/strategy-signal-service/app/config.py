@@ -108,6 +108,9 @@ class Settings:
     strategy_test_hooks: bool = field(default_factory=lambda: _env_bool("STRATEGY_TEST_HOOKS", False))
     execution_url: str = field(default_factory=lambda: _env_str("EXECUTION_URL", "http://localhost:8082"))
     position_url: str = field(default_factory=lambda: _env_str("POSITION_URL", "http://localhost:8083"))
+    # Phase 8: shared token. Sent on calls to execution/position, and required on our own /api/**
+    # (the gateway adds it). Empty = check off (unit tests, old local setups).
+    internal_token: str = field(default_factory=lambda: _env_str("INTERNAL_SERVICE_TOKEN", ""))
     trading_timeout_seconds: float = field(default_factory=lambda: _env_float("TRADING_TIMEOUT_SECONDS", 3.0))
 
     def __post_init__(self) -> None:

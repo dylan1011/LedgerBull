@@ -25,9 +25,27 @@ class OrderResult:
     filled_quantity: int = 0
 
 
+INTERNAL_TOKEN_HEADER = "X-Internal-Token"  # noqa: S105 (header name, not a secret)
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {INTERNAL_TOKEN_HEADER: token} if token else {}
+
+
 class PositionReader:
-    def __init__(self, base_url: str, timeout_seconds: float, transport: httpx.BaseTransport | None = None) -> None:
-        self._client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=transport)
+    def __init__(
+        self,
+        base_url: str,
+        timeout_seconds: float,
+        transport: httpx.BaseTransport | None = None,
+        internal_token: str = "",
+    ) -> None:
+        self._client = httpx.Client(
+            base_url=base_url.rstrip("/"),
+            timeout=timeout_seconds,
+            transport=transport,
+            headers=_headers(internal_token),
+        )
 
     def get(self, symbol: str) -> PositionView | None:
         """Net position and kill-state. 404 means never traded (flat). None means unknown: fail closed."""
@@ -51,9 +69,19 @@ class PositionReader:
 
 class OrderSender:
     def __init__(
-        self, base_url: str, timeout_seconds: float, retries: int = 1, transport: httpx.BaseTransport | None = None
+        self,
+        base_url: str,
+        timeout_seconds: float,
+        retries: int = 1,
+        transport: httpx.BaseTransport | None = None,
+        internal_token: str = "",
     ) -> None:
-        self._client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=transport)
+        self._client = httpx.Client(
+            base_url=base_url.rstrip("/"),
+            timeout=timeout_seconds,
+            transport=transport,
+            headers=_headers(internal_token),
+        )
         self._retries = max(0, retries)
 
     def market_order(self, order_id: str, symbol: str, side: str, quantity: int) -> OrderResult:

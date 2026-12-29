@@ -62,3 +62,7 @@ logs/
 
 # Committed Phase 0-6 acceptance script (local scripts/ stay ignored)
 !tools/verify-all.sh
+
+# Phase 8: dev certificates, private keys and generated secrets (tools/gen-dev-certs.sh)
+certs/
+*.p12

@@ -1,0 +1,18 @@
+# Tests skip DB wiring so CI does not need PostgreSQL.
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+      - org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.jpa.JpaRepositoriesAutoConfiguration
+ledgerbull:
+  auth:
+    jwt-secret: test-secret-that-is-at-least-32-bytes-long
+    issuer: ledgerbull-auth
+    token-ttl-minutes: 60
+    admin-username: admin
+    admin-password: ""
+    allow-registration: true
+  security:
+    internal-token: ""

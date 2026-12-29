@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-7, end to end.
+# LedgerBull acceptance check, Phases 0-8, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
@@ -8,6 +8,10 @@
 #   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
 #                                      restarts the signal service with the runner ON (test hooks),
 #                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
+#
+# Phase 8: the gateway is HTTPS + JWT and backends need the internal token, so this script
+# loads certs/dev-secrets.env and sends the token on direct calls (curl wrapper below).
+# It signs in as admin, and registers one throwaway TRADER user (p8_<time>) per run.
 #
 # Live checks send REAL orders to execution-service. They create rows in ledgerbull_execution:
 # one resting BUY that is then cancelled, one order rejected pre-trade for size, and one far
@@ -18,6 +22,17 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0
 for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; esac; done
+
+# Secrets are loaded only for the live checks (below), never for the unit suites: an exported
+# INTERNAL_SERVICE_TOKEN would turn the token check on inside the Spring/pytest test runs.
+CA="$ROOT/certs/ca.crt"; GW=https://localhost:8080; TOKEN=""
+export CA GW TOKEN
+# Direct calls to backends carry the internal token (the gateway strips and re-adds it).
+curl() { if [[ -n ${INTERNAL_SERVICE_TOKEN:-} ]]; then command curl -H "X-Internal-Token: $INTERNAL_SERVICE_TOKEN" "$@"; else command curl "$@"; fi; }
+# Calls through the gateway: HTTPS with our CA and the current JWT.
+gw() { command curl -s --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$@"; }
+export -f curl gw
+login() { command curl -s --cacert "$CA" -XPOST "$GW/api/auth/$1" -H 'Content-Type: application/json' -d "{\"username\":\"$2\",\"password\":\"$3\"}"; }
 
 PASS=0; FAIL=0; SKIP=0; ROWS=()
 rec() { ROWS+=("$1|$2|$3"); case $2 in PASS) PASS=$((PASS+1));; FAIL) FAIL=$((FAIL+1));; *) SKIP=$((SKIP+1));; esac; }
@@ -44,11 +59,15 @@ check S8 "CI runs signal tests"   grep -q "python-signal-service" .github/workfl
 check S9 "strategy OFF by default" grep -q '_env_bool("STRATEGY_ENABLED", False)' services/strategy-signal-service/app/config.py
 check S10 "long-only by default"  grep -q '_env_bool("STRATEGY_ALLOW_SHORT", False)' services/strategy-signal-service/app/config.py
 check S11 "gateway route /api/strategy" grep -q "/api/strategy/\*\*" services/api-gateway/src/main/resources/application.yml
+check S13 "no certs or keys tracked" bash -c '! git ls-files 2>/dev/null | grep -E "(^certs/|\.(key|p12|pem)$)"'
+check S14 "certs/ is gitignored"    bash -c 'git check-ignore -q certs/dev-secrets.env'
+check S15 "gateway HTTPS by default" grep -q 'enabled: ${GATEWAY_TLS_ENABLED:true}' services/api-gateway/src/main/resources/application.yml
+check S16 "stack runs engine mTLS"  grep -q 'ENGINE_TLS_ENABLED=true' tools/stack.sh
 check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
-  echo "== Unit suites (Phases 0-7) =="
-  for svc in eureka-server config-server api-gateway market-data-service execution-service position-service; do
+  echo "== Unit suites (Phases 0-8) =="
+  for svc in eureka-server config-server api-gateway market-data-service execution-service position-service auth-service; do
     echo "   running $svc tests..."
     check "U-$svc" "mvn test" mvn -B -ntp -q -f "services/$svc/pom.xml" test
   done
@@ -61,6 +80,10 @@ fi
 
 if [[ $STATIC == 0 ]]; then
   echo "== Live checks =="
+  if [[ -f certs/dev-secrets.env ]]; then set -a; source certs/dev-secrets.env; set +a
+  else echo "   certs/dev-secrets.env missing: run tools/stack.sh up first"; fi
+  TOKEN=$(login login "${LEDGERBULL_ADMIN_USERNAME:-admin}" "${LEDGERBULL_ADMIN_PASSWORD:-}" | j 'print(d["access_token"])' 2>/dev/null || echo "")
+  export TOKEN
   # Phase 1: live market data
   check P1a "latest BTC price"  bash -c "curl -sf localhost:8081/api/market-data/latest/BTC-USD | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"price\"]>0'"
   check P1b "history endpoint"  bash -c "curl -sf 'localhost:8081/api/market-data/history/BTC-USD?minutes=5' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d,list) and d'"
@@ -98,7 +121,7 @@ if d[\"status\"]==\"OK\":
 else:
     assert d[\"signal\"] is None and d[\"reason\"]
 print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\"))'"
-  check P6c "through gateway" curl -sf localhost:8080/api/signals/BTC-USD
+  check P6c "through gateway (HTTPS + JWT)" gw -f $GW/api/signals/BTC-USD
   check P6d "Redis signal:latest + TTL" bash -c 't=$(docker exec ledgerbull-redis redis-cli TTL signal:latest:BTC-USD); [ "$t" -ge 1 ] && [ "$t" -le 120 ] && docker exec ledgerbull-redis redis-cli GET signal:latest:BTC-USD | python3 -c "import json,sys; json.load(sys.stdin)"'
   check P6e "model metadata" bash -c "curl -sf localhost:8084/api/signals/model | python3 -c 'import json,sys; json.load(sys.stdin)'"
   check P6f "unknown symbol is 404" bash -c '[ "$(curl -s -o /dev/null -w %{http_code} localhost:8084/api/signals/DOGE-USD)" = 404 ]'
@@ -115,7 +138,7 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   # Phase 7: strategy runner, durable history, source tag, bulk fills, fill-id keys
   ENABLED=$(curl -sf localhost:8084/api/strategy/status | j 'print(str(d["enabled"]).lower())' 2>/dev/null || echo "")
   check P7a "strategy status" bash -c "curl -sf localhost:8084/api/strategy/status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"mode\"] in (\"LONG_ONLY\",\"LONG_SHORT\") and d[\"symbols\"], d; print(\"enabled\", d[\"enabled\"], d[\"mode\"])'"
-  check P7b "through gateway" curl -sf localhost:8080/api/strategy/status
+  check P7b "through gateway (HTTPS + JWT)" gw -f $GW/api/strategy/status
   B7=$(psql_exec "select count(*) from orders")
   check P7c "dry run decides, sends nothing" bash -c "curl -sf -XPOST 'localhost:8084/api/strategy/run-once?dry_run=true' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d and d[0][\"decision\"] in (\"HOLD\",\"SKIP\",\"DRY_RUN\"), d; print(d[0][\"decision\"], d[0][\"reason\"])'"
   A7=$(psql_exec "select count(*) from orders")
@@ -137,11 +160,39 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   LEGACY=$(psql_pos "select count(*) from processed_fills where execution_fill_id is null")
   check P7k "trade records keyed by fill id" test "$LEGACY" = 0
 
+  # Phase 8: security hardening
+  check P8a "admin sign-in returns a JWT" test -n "$TOKEN"
+  check P8b "gateway is HTTPS (trusted by our CA)" bash -c '[ "$(command curl -s -o /dev/null -w %{http_code} --cacert "$CA" $GW/api/positions)" = 401 ]'
+  check P8c "plain HTTP to gateway refused" bash -c 'c=$(command curl -s -o /dev/null -w %{http_code} http://localhost:8080/api/positions); [ "$c" != 200 ] && [ "$c" != 401 ]'
+  check P8d "no token is 401" bash -c '[ "$(command curl -s -o /dev/null -w %{http_code} --cacert "$CA" $GW/api/execution/book/BTC-USD)" = 401 ]'
+  check P8e "valid token reads positions" bash -c '[ "$(gw -o /dev/null -w %{http_code} $GW/api/positions)" = 200 ]'
+  check P8f "tampered token is 401" bash -c 'sig=${TOKEN##*.}; c=${sig:0:1}; [ "$c" = A ] && n=B || n=A; bad="${TOKEN%.*}.${n}${sig:1}"
+    [ "$(command curl -s -o /dev/null -w %{http_code} --cacert "$CA" -H "Authorization: Bearer $bad" $GW/api/positions)" = 401 ]'
+  TU="p8_$(date +%s)"; TP="trader-pass-$(date +%N)"
+  TTOKEN=$(login register "$TU" "$TP" | j 'print(d["access_token"] if d.get("role")=="TRADER" else "")' 2>/dev/null || echo "")
+  check P8g "register gives a TRADER token" test -n "$TTOKEN"
+  export TTOKEN TU
+  tgw() { command curl -s --cacert "$CA" -H "Authorization: Bearer $TTOKEN" "$@"; }
+  export -f tgw
+  check P8h "trader can read" bash -c '[ "$(tgw -o /dev/null -w %{http_code} $GW/api/positions)" = 200 ]'
+  check P8i "trader blocked from admin action (403)" bash -c '[ "$(tgw -o /dev/null -w %{http_code} -XPOST "$GW/api/strategy/run-once?dry_run=true")" = 403 ]'
+  check P8j "admin can do admin action" bash -c '[ "$(gw -o /dev/null -w %{http_code} -XPOST "$GW/api/strategy/run-once?dry_run=true")" = 200 ]'
+  check P8k "wrong password and unknown user look the same" bash -c '
+    a=$(command curl -s --cacert "$CA" -XPOST $GW/api/auth/login -H "Content-Type: application/json" -d "{\"username\":\"$TU\",\"password\":\"wrong-password-xx\"}")
+    b=$(command curl -s --cacert "$CA" -XPOST $GW/api/auth/login -H "Content-Type: application/json" -d "{\"username\":\"nobody_$TU\",\"password\":\"wrong-password-xx\"}")
+    echo "$a"; [ "$a" = "$b" ] && echo "$a" | grep -q "invalid username or password"'
+  check P8l "backends refuse calls without internal token" bash -c 'for u in localhost:8082/api/execution/book/BTC-USD localhost:8083/api/positions localhost:8084/api/signals/BTC-USD localhost:8085/api/auth/me; do [ "$(command curl -s -o /dev/null -w %{http_code} $u)" = 401 ] || { echo "$u not 401"; exit 1; }; done'
+  check P8m "health stays open" bash -c '[ "$(command curl -s -o /dev/null -w %{http_code} localhost:8083/actuator/health)" = 200 ] && [ "$(command curl -s -o /dev/null -w %{http_code} localhost:8084/health)" = 200 ]'
+  check P8n "order rate limit returns 429" bash -c 'for i in $(seq 65); do tgw -o /dev/null -w "%{http_code}\n" -XPOST -H "Content-Type: application/json" -d "{}" $GW/api/execution/orders; done | sort | uniq -c | tee /dev/stderr | grep -q " 429"'
+  check P8o "engine refuses plaintext gRPC" bash -c '! command curl -s -m 5 --http2-prior-knowledge -o /dev/null http://localhost:50051/'
+  check P8p "engine refuses TLS without client cert" bash -c '! python3 tools/tls-probe.py 127.0.0.1 50051 "$CA"'
+  check P8q "engine accepts the execution client cert" python3 tools/tls-probe.py 127.0.0.1 50051 "$CA" certs/execution-client.crt certs/execution-client.key
+
   if [[ $PIPELINE == 1 && -n $PX ]]; then
     echo "   (pipeline) restarting the signal service with the runner ON and test hooks..."
     # AUTO_RUN=false: the timer loop never trades on real signals during the test; only the
     # forced signals below place orders.
-    STRATEGY_ENABLED=true STRATEGY_AUTO_RUN=false STRATEGY_TEST_HOOKS=true STRATEGY_COOLDOWN_SECONDS=0 tools/stack.sh restart-signal >/dev/null
+    STRATEGY_ENABLED=true STRATEGY_AUTO_RUN=false STRATEGY_TEST_HOOKS=true STRATEGY_COOLDOWN_SECONDS=0 STRATEGY_MAX_ORDERS_PER_HOUR=1000 tools/stack.sh restart-signal >/dev/null
     N0=$(net_pos)
     ASK=$(curl -sf localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*1.002,2))')
     BID=$(curl -sf localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*0.998,2))')
@@ -157,7 +208,7 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
       rec "P7p long-only SELL skip" SKIP "BTC net is $N0 (not flat), rule covered by pytest"
     fi
     echo "   (pipeline) restarting the signal service with the runner OFF..."
-    env -u STRATEGY_ENABLED -u STRATEGY_TEST_HOOKS -u STRATEGY_COOLDOWN_SECONDS -u STRATEGY_AUTO_RUN tools/stack.sh restart-signal >/dev/null
+    env -u STRATEGY_ENABLED -u STRATEGY_TEST_HOOKS -u STRATEGY_COOLDOWN_SECONDS -u STRATEGY_AUTO_RUN -u STRATEGY_MAX_ORDERS_PER_HOUR tools/stack.sh restart-signal >/dev/null
     check P7q "runner OFF again" bash -c "curl -sf localhost:8084/api/strategy/status | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"test_hooks\"] is False'"
   elif [[ $PIPELINE == 1 ]]; then
     rec "P7l-q pipeline" SKIP "no live price"

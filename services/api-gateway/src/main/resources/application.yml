@@ -1,8 +1,20 @@
 server:
   port: 8080
+  # Phase 8: HTTPS. tools/gen-dev-certs.sh makes certs/gateway.p12 (trust certs/ca.crt).
+  ssl:
+    enabled: ${GATEWAY_TLS_ENABLED:true}
+    key-store: ${GATEWAY_KEYSTORE:file:certs/gateway.p12}
+    key-store-password: ${GATEWAY_KEYSTORE_PASSWORD:}
+    key-store-type: PKCS12
+    key-alias: gateway
 spring:
   application:
     name: api-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 500ms
   cloud:
     gateway:
       server:
@@ -25,7 +37,23 @@ spring:
               uri: ${SIGNAL_SERVICE_URL:http://localhost:8084}
               predicates:
                 - Path=/api/signals/**,/api/strategy/**
+            # Phase 8: users, login, JWTs.
+            - id: auth-service
+              uri: ${AUTH_SERVICE_URL:http://localhost:8085}
+              predicates:
+                - Path=/api/auth/**
 eureka:
   client:
     service-url:
       defaultZone: http://localhost:8761/eureka
+ledgerbull:
+  security:
+    # Shared with auth-service (signs) and checked here. At least 32 bytes.
+    jwt-secret: ${JWT_SECRET:}
+    # Sent to every backend as X-Internal-Token.
+    internal-token: ${INTERNAL_SERVICE_TOKEN:}
+  ratelimit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    orders-per-minute: ${RATE_LIMIT_ORDERS_PER_MINUTE:30}
+    api-per-minute: ${RATE_LIMIT_API_PER_MINUTE:300}
+    auth-per-minute: ${RATE_LIMIT_AUTH_PER_MINUTE:10}

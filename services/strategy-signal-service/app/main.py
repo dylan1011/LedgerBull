@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from .cache import SignalCache, redis_client
@@ -34,8 +35,9 @@ def build_service(settings: Settings, store: HistoryStore | None = None) -> Sign
 
 
 def build_runner(settings: Settings, store: HistoryStore) -> StrategyRunner:
-    positions = PositionReader(settings.position_url, settings.trading_timeout_seconds)
-    orders = OrderSender(settings.execution_url, settings.trading_timeout_seconds)
+    token = settings.internal_token
+    positions = PositionReader(settings.position_url, settings.trading_timeout_seconds, internal_token=token)
+    orders = OrderSender(settings.execution_url, settings.trading_timeout_seconds, internal_token=token)
     return StrategyRunner(settings, store, positions, orders)
 
 
@@ -65,7 +67,19 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    app = FastAPI(title="LedgerBull strategy-signal-service", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="LedgerBull strategy-signal-service", version="1.2.0", lifespan=lifespan)
+    expected_token = svc.settings.internal_token.encode()
+    if not expected_token:
+        log.warning("INTERNAL_SERVICE_TOKEN is empty: /api/** is open to any caller (dev only)")
+
+    @app.middleware("http")
+    async def internal_token_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        # Phase 8: only the gateway (which adds the token) may call /api/**. /health stays open.
+        if expected_token and request.url.path.startswith("/api/"):
+            given = request.headers.get("x-internal-token", "").encode()
+            if not hmac.compare_digest(given, expected_token):
+                return JSONResponse(status_code=401, content={"error": "missing or invalid internal token"})
+        return await call_next(request)
 
     @app.get("/health")
     def health() -> dict[str, object]:

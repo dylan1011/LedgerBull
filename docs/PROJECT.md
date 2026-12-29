@@ -79,11 +79,12 @@ Client / curl / frontend
 |---------|------|----------|------|
 | Eureka | 8761 | Java | Service discovery |
 | Config Server | 8888 | Java | Central config (skeleton) |
-| API Gateway | 8080 | Java | Spring Cloud Gateway |
+| API Gateway | 8080 (HTTPS) | Java | Spring Cloud Gateway MVC: JWT check, roles, Redis rate limits, identity headers |
 | Market Data | 8081 | Java | Live WS ingest → TimescaleDB + Redis |
 | Execution | 8082 | Java | Validate, risk, persist, gRPC to engine |
-| Matching Engine | 50051 | C++ | Order book + matching + WAL |
+| Matching Engine | 50051 (mTLS) | C++ | Order book + matching + WAL |
 | Position | 8083 | Java | Positions, FIFO PnL, post-trade risk |
+| Auth | 8085 | Java | Phase 8: users (BCrypt), sign-in, JWT issue. DB `ledgerbull_auth` on the 5433 server |
 | TimescaleDB | 5432 | Postgres | Market ticks |
 | Execution Postgres | 5433 | Postgres | Orders / fills |
 | Position Postgres | 5434 | Postgres | Positions / lots / risk |
@@ -144,7 +145,8 @@ LedgerBull/
 | 5 | Done | Pre-trade risk, post-trade monitor, loss-limit kill switch |
 | 6 | Done | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
 | 7 | Done | Strategy runner (signal → order through execution + risk), durable signal/decision history, `source` tag, bulk fills read, fill-id keys, short lots |
-| 8–12 | Planned | Security, resilience, observability, chaos, deploy |
+| 8 | Done | Security: auth-service (BCrypt + JWT), gateway JWT + roles + HTTPS, engine mTLS, Redis rate limits, internal service token |
+| 9–12 | Planned | Resilience, observability, chaos, deploy |
 
 ---
 
@@ -339,6 +341,26 @@ market-data --> signal (Phase 6) --> runner: plan() --> POST /api/execution/orde
 
 ---
 
+## 10c. Security (Phase 8)
+
+```
+client --HTTPS + JWT--> api-gateway :8080 --(X-Internal-Token, X-Auth-User, X-Auth-Roles)--> execution / position / signal / auth
+                         | 401 bad/missing JWT, 403 wrong role, 429 rate limit          execution --mTLS--> engine :50051
+```
+
+- **Certs and secrets:** `tools/gen-dev-certs.sh` (run by `tools/stack.sh up`) creates `certs/`: a dev CA (EC P-256, 825 days), `engine.crt` (server), `execution-client.crt` (client), `gateway.p12` (HTTPS), and `dev-secrets.env` with random `JWT_SECRET`, `INTERNAL_SERVICE_TOKEN`, `GATEWAY_KEYSTORE_PASSWORD`, `LEDGERBULL_ADMIN_PASSWORD`, `RISK_ADMIN_TOKEN`. `certs/` and `*.p12` are gitignored; verify S13/S14 check nothing is tracked.
+- **auth-service (8085):** `POST /api/auth/register` (TRADER only; `AUTH_ALLOW_REGISTRATION=false` closes it), `POST /api/auth/login` → `{access_token, token_type, expires_in, username, role}`, `GET /api/auth/me` (from gateway headers). Username 3-32 `[a-z0-9_.-]`, password 12-128 chars, BCrypt cost 12. Wrong password and unknown user return the same 401 message, and an unknown user still runs one BCrypt compare. Admin is created or reset at startup from `LEDGERBULL_ADMIN_USERNAME` / `LEDGERBULL_ADMIN_PASSWORD`. Flyway `V1__create_users_table.sql`.
+- **JWT:** HS256, `iss=ledgerbull-auth`, `sub=username`, `roles=[TRADER|ADMIN]`, `exp` = 60 min (`JWT_TTL_MINUTES`), `jti`. Secret must be ≥ 32 bytes; auth-service and gateway refuse to start otherwise.
+- **Gateway rules (`SecurityConfig`):** login/register open; ADMIN for `POST /api/positions/*/risk/reset`, `POST /api/positions/ingest-fills|recompute`, `POST /api/strategy/run-once`; everything else needs any valid token. Stateless, no sessions. Clearing a kill switch still also needs `X-Risk-Admin-Token` at position-service.
+- **Identity headers (`IdentityHeadersFilter`):** strips client-sent `X-Internal-Token`, `X-Auth-User`, `X-Auth-Roles`, `Authorization`; adds the internal token and the signed-in user and roles.
+- **Rate limits (`RateLimitFilter`):** Redis fixed 1-minute windows, key `ratelimit:{bucket}:{user|ip}:{minute}`. Buckets: `orders` (POST /api/execution/orders, 30), `api` (300), `auth` (per IP, 10). 429 + `Retry-After`. Redis down → requests pass with a WARN (pre-trade risk still guards orders). `RATE_LIMIT_*` env vars.
+- **Internal token:** execution, position, auth (`InternalTokenFilter`) and signal (middleware) reject `/api/**` without `X-Internal-Token` (constant-time compare); `/actuator/**` and `/health` stay open. Execution→position, position→execution and the strategy runner send it. Empty token = check off (unit tests only; WARN at startup).
+- **Engine mTLS:** engine reads `LEDGERBULL_ENGINE_TLS_CERT/KEY/CA` and requires a client cert signed by the CA (all three or none; none = plaintext with a loud log line). Execution: `ENGINE_TLS_ENABLED=true` + `ENGINE_TLS_CLIENT_CERT/KEY` (PKCS#8 PEM) + `ENGINE_TLS_CA`, via gRPC `TlsChannelCredentials`. `tools/stack.sh` turns both on. `tools/tls-probe.py` checks the engine refuses a client without a cert.
+- **Sign in by hand:** `source certs/dev-secrets.env; curl --cacert certs/ca.crt -XPOST https://localhost:8080/api/auth/login -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$LEDGERBULL_ADMIN_PASSWORD\"}"`.
+- **Known limits:** one shared HS256 secret (not per-service keys or JWKS); no refresh tokens or token revocation (tokens expire in 60 min); market-data-service (read-only public prices, in Docker) does not check the internal token yet; internal service-to-service HTTP is token-protected but not encrypted (single host); dev CA only.
+
+---
+
 ## 11. Frontend
 
 Path: `frontend/` — Next.js + TypeScript + Tailwind scaffold.  
@@ -495,11 +517,17 @@ Found by code review, unit tests, and live probes; verified again by `scripts/ve
 | 11 | Composite fill key merged two identical trades. | Key is `fill:{execution fill id}`; legacy composite rows upgraded in place, not double counted. | `ProcessedFillWriterTest`, verify P7k |
 | 12 | Lots were long-only; covering a short opened a long lot and lost the PnL. | Short (SELL) lots; BUY covers FIFO and realizes `(lot−buy)×qty`; flips handled; short unrealized. | `PositionServiceRecomputeTest` (+5) |
 
+### Fixed in Phase 8
+
+| # | Issue | Fix | Tests |
+|---|-------|-----|-------|
+| 13 | gRPC execution→engine was plaintext. | Mutual TLS (engine requires a CA-signed client cert). | verify P8o-P8q |
+| 4b | Kill-switch reset and admin actions reachable by anyone who could reach the port. | Gateway JWT + ADMIN role, backends need the internal token. | `ApiGatewayApplicationTests`, verify P8i/P8l |
+
 ### Still open (documented, not blocking)
 
 | # | Issue | Where | Severity | Target |
 |---|-------|-------|----------|--------|
-| 13 | gRPC execution→engine is plaintext; engine server has no TLS. | `GrpcClientConfig`, `server_main.cpp` | Medium | Phase 8 |
 | 14 | Risk limits duplicated in two `application.yml` files; config-server is empty and unused. | execution + position config | Low | Phase 8/12 |
 | 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Phase 9 |
 | 16 | `docker-compose.yml` containerises only market-data-service; api-gateway has no actuator. | `infra/`, `api-gateway/` | Low | Phase 12 |
