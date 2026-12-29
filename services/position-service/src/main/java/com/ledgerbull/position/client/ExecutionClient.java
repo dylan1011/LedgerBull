@@ -2,11 +2,14 @@ package com.ledgerbull.position.client;
 
 import com.ledgerbull.position.client.dto.ExecutionFillPage;
 import com.ledgerbull.position.client.dto.ExecutionIngestFill;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -20,9 +23,12 @@ public class ExecutionClient {
     static final int MAX_PAGES_PER_POLL = 200;
 
     private final RestClient executionRestClient;
+    private final CircuitBreaker breaker;
 
-    public ExecutionClient(RestClient executionRestClient) {
+    public ExecutionClient(
+            RestClient executionRestClient, @Qualifier("executionServiceBreaker") CircuitBreaker breaker) {
         this.executionRestClient = executionRestClient;
+        this.breaker = breaker;
     }
 
     /**
@@ -32,6 +38,23 @@ public class ExecutionClient {
      * connection errors.
      */
     public ExecutionFillsFetchResult fetchFillsAfter(long afterId) {
+        // Phase 9: while the breaker is OPEN, skip the call (no connect timeout per poll).
+        if (!breaker.tryAcquirePermission()) {
+            log.debug("execution circuit open: skipping fill poll");
+            return ExecutionFillsFetchResult.unreachable();
+        }
+        long started = System.nanoTime();
+        ExecutionFillsFetchResult result = fetch(afterId);
+        long took = System.nanoTime() - started;
+        if (result.executionReachable()) {
+            breaker.onSuccess(took, TimeUnit.NANOSECONDS);
+        } else {
+            breaker.onError(took, TimeUnit.NANOSECONDS, new IllegalStateException("execution unreachable"));
+        }
+        return result;
+    }
+
+    private ExecutionFillsFetchResult fetch(long afterId) {
         try {
             List<ExecutionIngestFill> fills = new ArrayList<>();
             long cursor = afterId;

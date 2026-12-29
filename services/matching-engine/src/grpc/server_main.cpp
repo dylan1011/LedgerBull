@@ -6,6 +6,8 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
 
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -13,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -23,6 +26,14 @@ std::string grpc_port() {
         }
     }
     return "50051";
+}
+
+// Phase 9: graceful shutdown. The signal handler only sets this flag (async-signal-safe);
+// a watcher thread sees it and stops the server cleanly.
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+extern "C" void on_stop_signal(int /*signum*/) {
+    g_stop_requested = 1;
 }
 
 const char* env_or_null(const char* name) {
@@ -109,7 +120,23 @@ int main() {
         return 1;
     }
 
+    std::signal(SIGTERM, on_stop_signal);
+    std::signal(SIGINT, on_stop_signal);
+    // Stop accepting new calls, give in-flight calls up to 3 s to finish, then exit. Every
+    // accepted order was already flushed to the event log before the book changed, so a
+    // restart replays to exactly the same book.
+    std::thread watcher([&server]() {
+        while (g_stop_requested == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::cout << "Stop signal received: draining in-flight calls (max 3s)...\n";
+        server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(3));
+    });
+
     std::cout << "Server ready.\n";
     server->Wait();
+    g_stop_requested = 1;  // also ends the watcher if Wait() returned for another reason
+    watcher.join();
+    std::cout << "Server stopped cleanly.\n";
     return 0;
 }

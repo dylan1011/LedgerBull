@@ -8,6 +8,9 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -24,7 +27,9 @@ import org.springframework.web.client.RestClientResponseException;
  * {@link NetPositionResult.Unavailable}. HTTP 404 (no row yet) is treated as net quantity 0 /
  * ACTIVE. Final failure after retries stays fail-closed at the risk layer.
  *
- * <p>A circuit breaker (Resilience4j) is planned for Phase 9 — not added here.
+ * <p>Phase 9: a circuit breaker ({@code positionService}) wraps the fetch. After repeated failures it
+ * OPENS and the client answers "unavailable" at once (no retries, no timeouts), so pre-trade risk
+ * rejects quickly (fail-closed) instead of every order waiting about a second.
  */
 @Component
 public class PositionClient {
@@ -38,6 +43,7 @@ public class PositionClient {
     private static final int MAX_RETRIES = 2;
 
     private final RestClient restClient;
+    private final CircuitBreaker breaker;
     // Single-instance assumption: this cache is per-JVM and not shared/replicated. Running
     // execution-service as more than one instance would let replicas see divergent stale reads
     // within the 1s TTL window; a shared cache (e.g. Redis) would be needed before scaling out.
@@ -46,7 +52,9 @@ public class PositionClient {
     public PositionClient(
             RiskProperties riskProperties,
             @Value("${ledgerbull.security.internal-token:}")
-                    String internalToken) {
+                    String internalToken,
+            @Qualifier("positionServiceBreaker") CircuitBreaker breaker) {
+        this.breaker = breaker;
         Duration connectTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceConnectTimeoutMs()));
         Duration readTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceReadTimeoutMs()));
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
@@ -83,6 +91,22 @@ public class PositionClient {
             return NetPositionResult.available(cached.netQuantity(), cached.killed(), cached.killReason());
         }
 
+        if (!breaker.tryAcquirePermission()) {
+            return NetPositionResult.unavailable("position-service circuit open (failing fast)");
+        }
+        long started = System.nanoTime();
+        NetPositionResult result = fetchWithRetries(key, now);
+        long took = System.nanoTime() - started;
+        if (result instanceof NetPositionResult.Available) {
+            breaker.onSuccess(took, TimeUnit.NANOSECONDS);
+        } else {
+            breaker.onError(took, TimeUnit.NANOSECONDS,
+                    new IllegalStateException(((NetPositionResult.Unavailable) result).detail()));
+        }
+        return result;
+    }
+
+    private NetPositionResult fetchWithRetries(String key, long now) {
         NetPositionResult last = fetchOnce(key);
         if (last instanceof NetPositionResult.Available available) {
             cache.put(

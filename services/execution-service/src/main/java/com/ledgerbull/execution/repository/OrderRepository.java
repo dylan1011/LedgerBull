@@ -15,4 +15,7 @@ public interface OrderRepository extends JpaRepository<OrderEntity, Long> {
     Page<OrderEntity> findByStatus(String status, Pageable pageable);
 
     Page<OrderEntity> findBySymbolAndStatus(String symbol, String status, Pageable pageable);
+
+    /** Phase 9: orders whose engine outcome is UNKNOWN, oldest first, in small batches. */
+    java.util.List<OrderEntity> findTop100ByStatusOrderByIdAsc(String status);
 }

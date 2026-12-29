@@ -66,3 +66,18 @@ logs/
 # Phase 8: dev certificates, private keys and generated secrets (tools/gen-dev-certs.sh)
 certs/
 *.p12
+
+# Local AI assistant files (kept on disk, never committed)
+CLAUDE.md
+AGENTS.md
+.claude/
+.cursor/
+.cursorrules
+
+# Local AI assistant files (kept on disk, never committed)
+CLAUDE.md
+AGENTS.md
+.claude/
+.cursor/
+.cursorrules
+*.diff

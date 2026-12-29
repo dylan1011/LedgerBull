@@ -5,22 +5,72 @@ import com.ledgerbull.execution.web.dto.BookResponse;
 import com.ledgerbull.execution.web.dto.CancelOrderResponse;
 import com.ledgerbull.execution.web.dto.FillResponse;
 import com.ledgerbull.execution.web.dto.SubmitOrderResponse;
-import com.ledgerbull.execution.web.error.EngineUnavailableException;
+import com.ledgerbull.execution.resilience.ResilienceProperties;
 import com.ledgerbull.execution.service.PriceConverter;
+import com.ledgerbull.execution.web.error.EngineTimeoutException;
+import com.ledgerbull.execution.web.error.EngineUnavailableException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import ledgerbull.api.MatchingEngineGrpc;
 import ledgerbull.api.MatchingEngineOuterClass;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
+/**
+ * gRPC calls to the matching engine. Phase 9: every call has a deadline and goes through the
+ * {@code matchingEngine} circuit breaker. When the breaker is OPEN calls fail at once with 503
+ * instead of each waiting for a timeout. Submits are never retried here (a retry after a
+ * timeout could place the order twice); the order id duplicate check is the safety net.
+ */
 @Component
 public class MatchingEngineClient {
 
     private final MatchingEngineGrpc.MatchingEngineBlockingStub stub;
+    private final CircuitBreaker breaker;
+    private final long deadlineMs;
 
-    public MatchingEngineClient(MatchingEngineGrpc.MatchingEngineBlockingStub stub) {
+    public MatchingEngineClient(
+            MatchingEngineGrpc.MatchingEngineBlockingStub stub,
+            @Qualifier("matchingEngineBreaker") CircuitBreaker breaker,
+            ResilienceProperties props) {
         this.stub = stub;
+        this.breaker = breaker;
+        this.deadlineMs = props.engineDeadlineMsOrDefault();
+    }
+
+    private MatchingEngineGrpc.MatchingEngineBlockingStub withDeadline() {
+        return stub.withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** Runs one RPC through the breaker and maps gRPC outages to our exceptions. */
+    private <T> T guarded(Supplier<T> rpc) {
+        try {
+            return breaker.executeSupplier(() -> {
+                try {
+                    return rpc.get();
+                } catch (StatusRuntimeException ex) {
+                    if (ex.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                        throw new EngineTimeoutException(
+                                "matching engine did not answer within " + deadlineMs + "ms (outcome unknown)", ex);
+                    }
+                    if (isUnreachable(ex)) {
+                        throw new EngineUnavailableException("matching engine unreachable", ex);
+                    }
+                    throw ex;
+                }
+            });
+        } catch (CallNotPermittedException ex) {
+            throw new EngineUnavailableException("matching engine circuit open (failing fast, retry later)", ex);
+        }
+    }
+
+    public CircuitBreaker.State breakerState() {
+        return breaker.getState();
     }
 
     public EngineSubmitResult submitOrder(
@@ -30,7 +80,7 @@ public class MatchingEngineClient {
             String type,
             long priceTicks,
             long quantity) {
-        try {
+        return guarded(() -> {
             MatchingEngineOuterClass.SubmitOrderRequest.Builder builder =
                     MatchingEngineOuterClass.SubmitOrderRequest.newBuilder()
                             .setOrderId(orderId)
@@ -43,53 +93,36 @@ public class MatchingEngineClient {
                 builder.setPrice(priceTicks);
             }
 
-            MatchingEngineOuterClass.SubmitOrderResponse response = stub.submitOrder(builder.build());
+            MatchingEngineOuterClass.SubmitOrderResponse response = withDeadline().submitOrder(builder.build());
             return mapSubmitResult(response);
-        } catch (StatusRuntimeException ex) {
-            if (isUnreachable(ex)) {
-                throw new EngineUnavailableException("matching engine unreachable", ex);
-            }
-            throw ex;
-        }
+        });
     }
 
     public CancelOrderResponse cancelOrder(String orderId) {
-        try {
-            MatchingEngineOuterClass.CancelOrderResponse response = stub.cancelOrder(
+        return guarded(() -> {
+            MatchingEngineOuterClass.CancelOrderResponse response = withDeadline().cancelOrder(
                     MatchingEngineOuterClass.CancelOrderRequest.newBuilder()
                             .setOrderId(orderId)
                             .build());
             return new CancelOrderResponse(response.getCancelled());
-        } catch (StatusRuntimeException ex) {
-            if (isUnreachable(ex)) {
-                throw new EngineUnavailableException("matching engine unreachable", ex);
-            }
-            throw ex;
-        }
+        });
     }
 
     public BookResponse queryBook(String symbol) {
-        try {
-            MatchingEngineOuterClass.BookQueryResponse response = stub.queryBook(
+        return guarded(() -> {
+            MatchingEngineOuterClass.BookQueryResponse response = withDeadline().queryBook(
                     MatchingEngineOuterClass.BookQueryRequest.newBuilder()
                             .setSymbol(symbol)
                             .build());
             return new BookResponse(
                     mapLevels(response.getBidsList()),
                     mapLevels(response.getAsksList()));
-        } catch (StatusRuntimeException ex) {
-            if (isUnreachable(ex)) {
-                throw new EngineUnavailableException("matching engine unreachable", ex);
-            }
-            throw ex;
-        }
+        });
     }
 
     private static boolean isUnreachable(StatusRuntimeException ex) {
         Status.Code code = ex.getStatus().getCode();
-        return code == Status.Code.UNAVAILABLE
-                || code == Status.Code.DEADLINE_EXCEEDED
-                || code == Status.Code.UNKNOWN;
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.UNKNOWN;
     }
 
     private static MatchingEngineOuterClass.Side parseSide(String side) {

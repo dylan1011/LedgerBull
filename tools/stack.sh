@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull: start / stop / check the whole stack (Phases 0-8) on Linux or a GitHub Codespace.
+# LedgerBull: start / stop / check the whole stack (Phases 0-9) on Linux or a GitHub Codespace.
 # The original scripts/stack-up.sh is gitignored and lives only on the author's Mac; this is the
 # committed equivalent for fresh machines.
 #
@@ -8,6 +8,8 @@
 #   tools/stack.sh down      stop the apps (keeps Docker volumes)
 #   tools/stack.sh logs NAME tail one log (engine, eureka, execution, position, auth, gateway, signal)
 #   tools/stack.sh restart-signal   restart only the Python service (picks up STRATEGY_* env)
+#   tools/stack.sh stop NAME | start NAME   failure drills (engine eureka execution position auth gateway signal)
+#   tools/stack.sh crash-engine             kill -9 the engine; the supervisor restarts it
 #
 # The strategy runner is OFF by default. To let it trade (paper orders through execution):
 #   STRATEGY_ENABLED=true tools/stack.sh restart-signal
@@ -121,36 +123,27 @@ up() {
 
   say "2/8 Matching engine (mTLS)"
   build_engine
-  start_bg engine env LEDGERBULL_ENGINE_LOG_PATH="$ROOT/data/engine-events.log" \
-    LEDGERBULL_ENGINE_TLS_CERT="$ROOT/certs/engine.crt" LEDGERBULL_ENGINE_TLS_KEY="$ROOT/certs/engine.key" \
-    LEDGERBULL_ENGINE_TLS_CA="$ROOT/certs/ca.crt" \
-    services/matching-engine/build/matching_engine_server
-  wait_port engine 50051 30
+  start_one engine
 
   say "3/8 Eureka"
   build_java eureka-server
-  start_bg eureka java -jar "$(jar_of eureka-server)"
-  wait_port eureka 8761 120
+  start_one eureka
 
   say "4/8 Execution service"
   build_java execution-service
-  start_bg execution java -jar "$(jar_of execution-service)"
-  wait_port execution 8082 180
+  start_one execution
 
   say "5/8 Position service"
   build_java position-service
-  start_bg position java -jar "$(jar_of position-service)"
-  wait_port position 8083 180
+  start_one position
 
   say "6/8 Auth service (users, JWT)"
   build_java auth-service
-  start_bg auth java -jar "$(jar_of auth-service)"
-  wait_port auth 8085 180
+  start_one auth
 
   say "7/8 API gateway (HTTPS, JWT, rate limits)"
   build_java api-gateway
-  start_bg gateway java -jar "$(jar_of api-gateway)"
-  wait_https gateway https://localhost:8080/api/auth/login 180
+  start_one gateway
 
   say "8/8 Strategy-signal service + strategy runner (Phases 6-7)"
   build_signal
@@ -182,6 +175,41 @@ status() {
   done
 }
 
+# Phase 9: start one process (used by `up` and by `start NAME` in failure drills).
+# The engine runs under tools/supervise.sh, so if it crashes it is started again and replays
+# its event log; `stop engine` stops the supervisor too (a real outage).
+start_one() {
+  case $1 in
+    engine)
+      start_bg engine env SUPERVISE_COUNT_FILE="$LOGS/engine.restarts" tools/supervise.sh engine \
+        env LEDGERBULL_ENGINE_LOG_PATH="$ROOT/data/engine-events.log" \
+        LEDGERBULL_ENGINE_TLS_CERT="$ROOT/certs/engine.crt" LEDGERBULL_ENGINE_TLS_KEY="$ROOT/certs/engine.key" \
+        LEDGERBULL_ENGINE_TLS_CA="$ROOT/certs/ca.crt" \
+        services/matching-engine/build/matching_engine_server
+      wait_port engine 50051 30 ;;
+    eureka) start_bg eureka java -jar "$(jar_of eureka-server)"; wait_port eureka 8761 120 ;;
+    execution) start_bg execution java -jar "$(jar_of execution-service)"; wait_port execution 8082 180 ;;
+    position) start_bg position java -jar "$(jar_of position-service)"; wait_port position 8083 180 ;;
+    auth) start_bg auth java -jar "$(jar_of auth-service)"; wait_port auth 8085 180 ;;
+    gateway) start_bg gateway java -jar "$(jar_of api-gateway)"; wait_https gateway https://localhost:8080/api/auth/login 180 ;;
+    signal) start_signal ;;
+    *) bad "unknown service $1"; return 2 ;;
+  esac
+}
+
+port_of() {
+  case $1 in engine) echo 50051 ;; eureka) echo 8761 ;; execution) echo 8082 ;; position) echo 8083 ;;
+    auth) echo 8085 ;; gateway) echo 8080 ;; signal) echo 8084 ;; *) echo 0 ;; esac
+}
+
+stop_one() {
+  local n=$1 port
+  port=$(port_of "$n")
+  if [[ -f "$LOGS/$n.pid" ]]; then kill "$(cat "$LOGS/$n.pid")" 2>/dev/null || true; rm -f "$LOGS/$n.pid"; fi
+  for _ in $(seq 60); do (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null || { ok "stopped $n"; return 0; }; sleep 0.5; done
+  bad "$n still listening on $port"; return 1
+}
+
 down() {
   for n in signal gateway auth position execution eureka engine; do
     if [[ -f "$LOGS/$n.pid" ]]; then kill "$(cat "$LOGS/$n.pid")" 2>/dev/null || true; rm -f "$LOGS/$n.pid"; ok "stopped $n"; fi
@@ -195,5 +223,9 @@ case "${1:-}" in
   down) down ;;
   logs) tail -n 80 -f "$LOGS/${2:?name}.log" ;;
   restart-signal) restart_signal ;;
-  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal"; exit 2 ;;
+  # Phase 9 failure drills:
+  stop) load_secrets; stop_one "${2:?name}" ;;
+  start) load_secrets; start_one "${2:?name}" ;;
+  crash-engine) pkill -9 -f '^services/matching-engine/build/matching_engine_server' && ok "engine killed (-9); supervisor restarts it" ;;
+  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal|stop NAME|start NAME|crash-engine"; exit 2 ;;
 esac

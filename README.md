@@ -21,7 +21,7 @@
 | 6 | AI/ML signals (Python) | ✅ Done |
 | 7 | Full pipeline (data → decision → execution → risk) | ✅ Done |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ✅ Done |
-| 9 | Reliability (circuit breakers, failover, graceful fallback) | ⬜ Planned |
+| 9 | Reliability (circuit breakers, failover, graceful fallback) | ✅ Done |
 | 10 | Observability (metrics, tracing, logs, alerts) | ⬜ Planned |
 | 11 | Chaos / resilience testing | ⬜ Planned |
 | 12 | Deployment and backups | ⬜ Planned |
@@ -72,7 +72,7 @@ Every push runs two workflows:
   - **TruffleHog** — scans for leaked secrets (API keys, passwords).
   - *(OWASP Dependency-Check was removed because its NVD feed was too slow/unreliable in CI; Trivy covers dependency CVEs.)*
 
-**Planned for later phases** (listed to show the plan, not yet built): Resilience4j (Phase 9); Prometheus, Grafana, Zipkin, Loki (Phase 10); Kubernetes + Helm (scaling). A Next.js + TypeScript + Tailwind frontend is scaffolded.
+**Planned for later phases** (listed to show the plan, not yet built): Prometheus, Grafana, Zipkin, Loki (Phase 10); Kubernetes + Helm (scaling). A Next.js + TypeScript + Tailwind frontend is scaffolded.
 
 ---
 
@@ -150,6 +150,15 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - **HTTPS on the gateway (port 8080)** and **mutual TLS between execution-service and the C++ matching engine**: the engine only accepts a client that shows a certificate signed by our CA. `tools/gen-dev-certs.sh` makes the dev CA, the certs and random dev secrets in `certs/` (gitignored).
 - **Rate limits per user in Redis:** 30 orders/minute, 300 other calls/minute, 10 sign-in attempts/minute per IP. Over the limit returns 429 with `Retry-After`.
 - **Backends only trust the gateway:** execution, position, signal and auth services reject `/api` calls without the internal service token. The gateway strips any identity headers a client sends and adds its own (`X-Auth-User`, `X-Auth-Roles`).
+
+**Phase 9 — Reliability.**
+- **Circuit breakers (Resilience4j)** on every call that can hang: execution → engine, execution → position, position → execution, and one per backend at the gateway. After repeated failures a breaker opens and calls fail at once with a clear message, then a trial call closes it again when the service is back. The Python service has its own small breaker for market-data, position and execution calls.
+- **Deadlines and timeouts:** every gRPC call to the engine has a 2 s deadline; Redis calls give up after 500 ms; the gateway has connect and read timeouts.
+- **Fail closed, never guess:** no position or no market price means the order is rejected. A submit that timed out is marked `UNKNOWN` (it may be on the book), not "rejected", and a background job settles it once the engine answers.
+- **Self-healing engine:** the matching engine runs under a supervisor that restarts it after a crash; it replays its event log, so resting orders come back. On stop it drains in-flight calls first.
+- **Graceful degradation:** with the engine down, order history still reads; with execution down, positions still read; with auth down, signed-in users keep working; with Redis down, the gateway still serves (rate limit fails open) while risk fails closed. A down backend gives a clean 503 JSON with `Retry-After`, never a 500.
+- **Health probes:** `/actuator/health` shows each breaker's state; `/actuator/health/liveness` and `/readiness` are on.
+- **Failure drills:** `tools/verify-all.sh --resilience` breaks one part at a time (crash, stop, Redis down) and checks both the degraded behaviour and the recovery.
 
 ---
 
@@ -270,6 +279,6 @@ curl http://localhost:8083/api/positions
 ## Design notes and honest scope
 
 - **Real data, simulated execution.** Crypto uses live real-time data; equities (later) will use free delayed data as a simulation. No real trades are placed — that needs a broker license and is out of scope.
-- **Left for later phases on purpose:** circuit breakers + failover (Phase 9); observability (Phase 10); backups (Phase 12). Dev certificates are self-signed by a local CA; a real deployment would use a real CA and a secret manager.
+- **Left for later phases on purpose:** observability (Phase 10); backups (Phase 12). Dev certificates are self-signed by a local CA; a real deployment would use a real CA and a secret manager.
 - **Known limits (free single-VM setup):** the matching engine is single-threaded for now; there is no true high-availability failover (that needs paid multi-node infra); exchange-grade microsecond latency is not a goal on shared free infra. These are clear, on-purpose trade-offs, not mistakes.
 - **Single-instance assumption in risk state:** `execution-service`'s `PositionClient` position cache, `position-service`'s `PostTradeRiskMonitor` breach-dedup maps, and its `FillIngestionScheduler` poller all hold per-JVM in-memory state with no cross-instance sharing or leader election. Each is safe as a single instance (the normal deployment here) but would need a shared cache and/or leader election before running either service as more than one replica.

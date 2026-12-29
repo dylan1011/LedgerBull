@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from ..resilience import CircuitBreaker
+
 
 @dataclass(frozen=True)
 class PositionView:
@@ -39,6 +41,7 @@ class PositionReader:
         timeout_seconds: float,
         transport: httpx.BaseTransport | None = None,
         internal_token: str = "",
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
@@ -46,13 +49,21 @@ class PositionReader:
             transport=transport,
             headers=_headers(internal_token),
         )
+        self.breaker = breaker or CircuitBreaker("position-service")
 
     def get(self, symbol: str) -> PositionView | None:
         """Net position and kill-state. 404 means never traded (flat). None means unknown: fail closed."""
+        if not self.breaker.allow():
+            return None  # circuit open: unknown position, the runner skips (fail closed)
         try:
             response = self._client.get(f"/api/positions/{symbol}")
         except httpx.HTTPError:
+            self.breaker.record_failure()
             return None
+        if response.status_code >= 500:
+            self.breaker.record_failure()
+            return None
+        self.breaker.record_success()
         if response.status_code == 404:
             return PositionView(net_quantity=0, killed=False)
         if response.status_code != 200:
@@ -75,6 +86,7 @@ class OrderSender:
         retries: int = 1,
         transport: httpx.BaseTransport | None = None,
         internal_token: str = "",
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
@@ -83,6 +95,7 @@ class OrderSender:
             headers=_headers(internal_token),
         )
         self._retries = max(0, retries)
+        self.breaker = breaker or CircuitBreaker("execution-service")
 
     def market_order(self, order_id: str, symbol: str, side: str, quantity: int) -> OrderResult:
         """Sends one MARKET order tagged source=STRATEGY.
@@ -98,6 +111,8 @@ class OrderSender:
             "quantity": quantity,
             "source": "STRATEGY",
         }
+        if not self.breaker.allow():
+            return OrderResult("ERROR", "execution circuit open (failing fast, no order sent)")
         last = "unknown error"
         for attempt in range(self._retries + 1):
             try:
@@ -105,7 +120,14 @@ class OrderSender:
             except httpx.HTTPError as exc:
                 last = type(exc).__name__
                 continue
-            return self._interpret(response, retried=attempt > 0)
+            result = self._interpret(response, retried=attempt > 0)
+            # 5xx (e.g. 503 engine unavailable, 504 engine timeout) means the order path is down.
+            if response.status_code >= 500:
+                self.breaker.record_failure()
+            else:
+                self.breaker.record_success()
+            return result
+        self.breaker.record_failure()
         return OrderResult("ERROR", f"execution unreachable ({last})")
 
     @staticmethod

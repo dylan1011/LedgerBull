@@ -28,7 +28,7 @@ It uses **real market data** and a **real matching engine**, but it does **not**
 | Live crypto feed, matching, orders, positions, risk | Real broker routing |
 | Local Docker Compose + Maven/CMake | Full K8s production HA |
 | Pre-trade + post-trade risk, kill switch | Phase 8 TLS/mTLS/auth/rate limits |
-| Trivy + TruffleHog + lint CI | Phase 9 Resilience4j, Phase 10 full observability |
+| Trivy + TruffleHog + lint CI, Resilience4j breakers | Phase 10 full observability |
 
 ---
 
@@ -146,7 +146,8 @@ LedgerBull/
 | 6 | Done | Python strategy-signal-service: 1-min bars, features, logistic-regression model with walk-forward holdout, baseline fallback, fail-closed, Redis `signal:latest:*` |
 | 7 | Done | Strategy runner (signal → order through execution + risk), durable signal/decision history, `source` tag, bulk fills read, fill-id keys, short lots |
 | 8 | Done | Security: auth-service (BCrypt + JWT), gateway JWT + roles + HTTPS, engine mTLS, Redis rate limits, internal service token |
-| 9–12 | Planned | Resilience, observability, chaos, deploy |
+| 9 | Done | Reliability: breakers, deadlines, fail-closed, UNKNOWN-order settling, supervised engine, graceful shutdown, health probes, failure drills |
+| 10–12 | Planned | Observability, chaos, deploy |
 
 ---
 
@@ -358,6 +359,28 @@ client --HTTPS + JWT--> api-gateway :8080 --(X-Internal-Token, X-Auth-User, X-Au
 - **Engine mTLS:** engine reads `LEDGERBULL_ENGINE_TLS_CERT/KEY/CA` and requires a client cert signed by the CA (all three or none; none = plaintext with a loud log line). Execution: `ENGINE_TLS_ENABLED=true` + `ENGINE_TLS_CLIENT_CERT/KEY` (PKCS#8 PEM) + `ENGINE_TLS_CA`, via gRPC `TlsChannelCredentials`. `tools/stack.sh` turns both on. `tools/tls-probe.py` checks the engine refuses a client without a cert.
 - **Sign in by hand:** `source certs/dev-secrets.env; curl --cacert certs/ca.crt -XPOST https://localhost:8080/api/auth/login -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$LEDGERBULL_ADMIN_PASSWORD\"}"`.
 - **Known limits:** one shared HS256 secret (not per-service keys or JWKS); no refresh tokens or token revocation (tokens expire in 60 min); market-data-service (read-only public prices, in Docker) does not check the internal token yet; internal service-to-service HTTP is token-protected but not encrypted (single host); dev CA only.
+
+---
+
+## 10d. Reliability (Phase 9)
+
+| Call | Timeout / deadline | Breaker (name) | When it is open |
+|------|--------------------|----------------|-----------------|
+| execution → engine (gRPC) | 2 s deadline per call (`ENGINE_DEADLINE_MS`) | `matchingEngine`: window 10, min 5, ≥50% fail, open 10 s, 2 trial calls | 503 at once ("circuit open"); order REJECTED |
+| execution → position | connect 500 ms, read per config, 2 retries | `positionService` (same rules) | "position data unavailable (fail-closed)" at once |
+| position → execution (fill poll) | RestClient timeouts | `executionService`: window 6, min 3, open 15 s, 1 trial | poll skipped; positions still served |
+| gateway → each backend | connect 2 s, read 15 s | one per backend (`BackendGuardFilter`), open 10 s | 503 JSON `{"error":"service_unavailable","service":...}` + `Retry-After` |
+| signal → market-data / position / execution | httpx timeouts, retries with jittered backoff | consecutive-failure breaker (`app/resilience.py`), 5 fails, open 10 s | signal UNAVAILABLE / runner SKIP / order ERROR, no call made |
+| any → Redis | 500 ms command + connect timeout | none (fast timeout) | risk: "market price unavailable (fail-closed)"; gateway rate limit lets requests through |
+
+- **What counts as a failure:** only "the other side is not answering" (connection refused, timeout, gRPC UNAVAILABLE/DEADLINE_EXCEEDED, 502/504). A normal answer (reject, 400, 404, a backend's own 503) does not open a breaker.
+- **No blind retries on submit:** a retry after a timeout could place an order twice. Safe retries reuse the same `order_id` (execution returns 409 for a duplicate, the strategy runner treats that as "already placed").
+- **UNKNOWN orders:** a submit that hits the deadline is marked `UNKNOWN`, the API answers 504. `UnknownOrderResolver` (every 10 s, `UNKNOWN_ORDER_CHECK_MS`) asks the engine to cancel that id when it answers: cancelled → `CANCELLED` (it was resting), not found → `REJECTED`. Known limit: if it fully traded during the timeout, those trade records were not saved.
+- **Faster recovery:** when `matchingEngine` goes HALF_OPEN, the gRPC channel's reconnect backoff is reset, so the trial call reconnects at once.
+- **Engine:** `tools/supervise.sh` restarts it on exit (1, 2, 4 ... 10 s backoff; restart count in `logs/engine.restarts`). SIGTERM/SIGINT → stop accepting, drain up to 3 s, exit; the event log was flushed before every book change, so replay gives the same book.
+- **Health:** `/actuator/health` (details on) shows `matchingEngine`, `positionService` (execution) and `executionService` (position): CLOSED = UP, HALF_OPEN = UNKNOWN, OPEN = DOWN. Probes: `/actuator/health/liveness`, `/actuator/health/readiness`. Gateway: `GET /api/gateway/circuits` (signed in). Signal: `/health` → `circuits`.
+- **Drills:** `tools/stack.sh stop NAME | start NAME | crash-engine`, and `tools/verify-all.sh --resilience` (R1-R11): probes, duplicate ids, UNKNOWN settling, engine crash + replay, engine outage (fail fast, REJECTED, recovery), position outage (fail closed), execution outage (positions keep serving), Redis outage, auth outage (JWTs keep working), signal outage (gateway breaker), strategy runner with execution down.
+- **Known limits:** breakers are per process (not shared across replicas); no automatic failover to a second engine (single VM); market-data-service (Docker) has no breaker of its own.
 
 ---
 

@@ -9,6 +9,7 @@ import com.ledgerbull.execution.repository.OrderRepository;
 import com.ledgerbull.execution.risk.RiskDecision;
 import com.ledgerbull.execution.risk.RiskEngine;
 import com.ledgerbull.execution.web.error.EngineRejectedException;
+import com.ledgerbull.execution.web.error.EngineTimeoutException;
 import com.ledgerbull.execution.web.error.EngineUnavailableException;
 import com.ledgerbull.execution.web.error.OrderCancelConflictException;
 import com.ledgerbull.execution.web.error.OrderDuplicateException;
@@ -97,7 +98,13 @@ public class ExecutionService {
             }
             matchPersistenceService.persistMatchResults(savedOrder, result.fills());
             return result.response();
+        } catch (EngineTimeoutException ex) {
+            // Phase 9: the engine may have the order. Do not call it rejected; UnknownOrderResolver
+            // settles it once the engine answers again.
+            markOrderUnknown(savedOrder);
+            throw ex;
         } catch (EngineUnavailableException ex) {
+            // Never reached the engine (connection refused or circuit open): safe to reject.
             markOrderRejected(savedOrder, ex.getMessage());
             throw ex;
         }
@@ -119,6 +126,16 @@ public class ExecutionService {
         entity.setStatus("NEW");
         entity.setSource(validated.source());
         return orderRepository.save(entity);
+    }
+
+    private void markOrderUnknown(OrderEntity order) {
+        if (!"NEW".equals(order.getStatus())) {
+            return;
+        }
+        order.setStatus(UnknownOrderResolver.UNKNOWN);
+        orderRepository.save(order);
+        log.warn("Order {} outcome UNKNOWN after engine timeout; will settle when the engine is back",
+                order.getOrderId());
     }
 
     private void markOrderRejected(OrderEntity order, String reason) {

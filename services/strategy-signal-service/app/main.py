@@ -16,6 +16,7 @@ from .cache import SignalCache, redis_client
 from .clients.market_data import MarketDataClient
 from .clients.trading import OrderSender, PositionReader
 from .config import Settings
+from .resilience import CircuitBreaker
 from .service import SignalService
 from .store import HistoryStore
 from .strategy import StrategyRunner, override_signal
@@ -28,16 +29,35 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": code, "message": message})
 
 
+def _breaker(name: str, settings: Settings) -> CircuitBreaker:
+    return CircuitBreaker(name, settings.circuit_failure_threshold, settings.circuit_open_seconds)
+
+
 def build_service(settings: Settings, store: HistoryStore | None = None) -> SignalService:
-    market = MarketDataClient(settings.market_data_url, settings.http_timeout_seconds, settings.http_retries)
+    market = MarketDataClient(
+        settings.market_data_url,
+        settings.http_timeout_seconds,
+        settings.http_retries,
+        breaker=_breaker("market-data", settings),
+    )
     cache = SignalCache(redis_client(settings.redis_host, settings.redis_port), settings.redis_ttl_seconds)
     return SignalService(settings, market, cache, store=store)
 
 
 def build_runner(settings: Settings, store: HistoryStore) -> StrategyRunner:
     token = settings.internal_token
-    positions = PositionReader(settings.position_url, settings.trading_timeout_seconds, internal_token=token)
-    orders = OrderSender(settings.execution_url, settings.trading_timeout_seconds, internal_token=token)
+    positions = PositionReader(
+        settings.position_url,
+        settings.trading_timeout_seconds,
+        internal_token=token,
+        breaker=_breaker("position-service", settings),
+    )
+    orders = OrderSender(
+        settings.execution_url,
+        settings.trading_timeout_seconds,
+        internal_token=token,
+        breaker=_breaker("execution-service", settings),
+    )
     return StrategyRunner(settings, store, positions, orders)
 
 
@@ -94,6 +114,16 @@ def create_app(
             "models_trained": {s: r is not None for s, r in models.items()},
             "history_store": svc.store is not None,
             "strategy_enabled": bool(strat and strat.enabled),
+            # Phase 9: breaker states for outbound calls.
+            "circuits": {
+                name: client.breaker.snapshot()
+                for name, client in (
+                    ("market-data", svc.market_data),
+                    ("position-service", strat.positions if strat else None),
+                    ("execution-service", strat.orders if strat else None),
+                )
+                if client is not None and hasattr(client, "breaker")
+            },
         }
 
     @app.get("/api/signals")

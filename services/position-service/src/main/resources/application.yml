@@ -18,6 +18,9 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      # Phase 9: fail fast when Redis is down (the default would wait up to 60 s per call).
+      timeout: 500ms
+      connect-timeout: 500ms
 execution:
   host: ${EXECUTION_HOST:localhost}
   port: ${EXECUTION_PORT:8082}
@@ -30,12 +33,25 @@ management:
     web:
       exposure:
         include: health,info,prometheus
+  endpoint:
+    health:
+      show-details: always
+      probes:
+        enabled: true
   health:
     redis:
       enabled: false
 
 # Phase 5E post-trade limits (same names/semantics as execution-service ledgerbull.risk).
 ledgerbull:
+  # Phase 9: breaker on the fill poll to execution-service (see execution-service yml for the rules).
+  resilience:
+    execution:
+      window-size: 6
+      minimum-calls: 3
+      failure-rate-percent: 50
+      open-seconds: ${EXECUTION_BREAKER_OPEN_SECONDS:15}
+      half-open-calls: 1
   # Phase 8: shared token every caller of /api/** must send (header X-Internal-Token).
   security:
     internal-token: ${INTERNAL_SERVICE_TOKEN:}
