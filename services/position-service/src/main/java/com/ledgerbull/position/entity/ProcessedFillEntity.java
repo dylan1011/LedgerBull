@@ -21,6 +21,10 @@ public class ProcessedFillEntity {
     @Column(name = "source_fill_id", nullable = false, unique = true, length = 64)
     private String sourceFillId;
 
+    /** Execution's own fill id (Phase 7). Null only on rows saved before Phase 7. */
+    @Column(name = "execution_fill_id", unique = true)
+    private Long executionFillId;
+
     @Column(name = "taker_order_id", nullable = false, length = 64)
     private String takerOrderId;
 
@@ -66,6 +70,14 @@ public class ProcessedFillEntity {
 
     public void setSourceFillId(String sourceFillId) {
         this.sourceFillId = sourceFillId;
+    }
+
+    public Long getExecutionFillId() {
+        return executionFillId;
+    }
+
+    public void setExecutionFillId(Long executionFillId) {
+        this.executionFillId = executionFillId;
     }
 
     public String getTakerOrderId() {

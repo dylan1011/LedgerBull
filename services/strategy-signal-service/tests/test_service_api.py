@@ -168,8 +168,11 @@ def test_api_history_and_model(api):
     assert set(model) == {"BTC-USD", "ETH-USD"}
 
 
-def test_no_order_placement_code_in_service():
-    # Phase 6 must never talk to execution-service (that is Phase 7).
+def test_only_the_trading_client_talks_to_execution():
+    # Phase 7: orders go out from one module only (app/clients/trading.py), never from scoring.
     import pathlib
-    src = "\n".join(p.read_text() for p in pathlib.Path(__file__).parents[1].joinpath("app").rglob("*.py"))
-    assert "/api/execution" not in src and ":8082" not in src
+
+    app_dir = pathlib.Path(__file__).parents[1].joinpath("app")
+    callers = sorted(p.name for p in app_dir.rglob("*.py") if "/api/execution" in p.read_text())
+    assert callers == ["trading.py"]
+    assert "/api/execution" not in (app_dir / "service.py").read_text()

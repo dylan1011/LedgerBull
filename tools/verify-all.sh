@@ -1,24 +1,35 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-6, end to end.
+# LedgerBull acceptance check, Phases 0-7, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
 #   tools/verify-all.sh --skip-build   live checks only (skip Maven / CMake / pytest)
 #   tools/verify-all.sh --disruptive   also stop market-data briefly to prove signals fail closed
+#   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
+#                                      restarts the signal service with the runner ON (test hooks),
+#                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
 #
 # Live checks send REAL orders to execution-service. They create rows in ledgerbull_execution:
-# one resting BUY that is then cancelled, and one order rejected pre-trade for size.
+# one resting BUY that is then cancelled, one order rejected pre-trade for size, and one far
+# resting BUY tagged STRATEGY that is then cancelled. --pipeline adds 2 resting orders and 2
+# strategy MARKET orders that fill against them (net position ends where it started).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-STATIC=0; SKIP_BUILD=0; DISRUPT=0
-for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; esac; done
+STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0
+for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; esac; done
 
 PASS=0; FAIL=0; SKIP=0; ROWS=()
 rec() { ROWS+=("$1|$2|$3"); case $2 in PASS) PASS=$((PASS+1));; FAIL) FAIL=$((FAIL+1));; *) SKIP=$((SKIP+1));; esac; }
 check() { local id=$1 name=$2; shift 2; if "$@" >/tmp/lb_verify.out 2>&1; then rec "$id $name" PASS ""; else rec "$id $name" FAIL "$(tail -c 160 /tmp/lb_verify.out | tr '\n' ' ')"; fi; }
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); $1"; }
 psql_exec() { docker exec ledgerbull-postgres psql -U ledgerbull -d ledgerbull_execution -tAc "$1" 2>/dev/null | tr -d ' '; }
+psql_pos()  { docker exec ledgerbull-position-postgres psql -U ledgerbull -d ledgerbull_position -tAc "$1" 2>/dev/null | tr -d ' '; }
+net_pos()   { curl -s localhost:8083/api/positions/BTC-USD | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("net_quantity",0))
+except Exception: print(0)'; }
+wait_net()  { for _ in $(seq 30); do [ "$(net_pos)" = "$1" ] && return 0; sleep 1; done; echo "net is $(net_pos), wanted $1"; return 1; }
+post_order() { curl -s -XPOST localhost:8082/api/execution/orders -H 'Content-Type: application/json' -d "$1"; }
 new_id() { echo "$(date +%s%3N)$((RANDOM % 90 + 10))"; }
 
 echo "== Static checks =="
@@ -26,13 +37,17 @@ check S1 "repo layout"            test -f services/matching-engine/CMakeLists.tx
 check S2 "signal service present" test -f services/strategy-signal-service/app/main.py -a -f services/strategy-signal-service/requirements.txt
 check S3 "python deps pinned"     bash -c '! grep -vE "^(#|$|[A-Za-z0-9_.-]+==[0-9][^ ]*$)" services/strategy-signal-service/requirements.txt'
 check S4 "gateway route /api/signals" grep -q "Path=/api/signals/\*\*" services/api-gateway/src/main/resources/application.yml
-check S5 "signal svc never calls execution" bash -c '! grep -rnE "/api/execution|:8082" services/strategy-signal-service/app'
+check S5 "only trading client calls execution" bash -c '[ "$(grep -rl --include="*.py" "/api/execution" services/strategy-signal-service/app)" = services/strategy-signal-service/app/clients/trading.py ]'
 check S6 "no .env tracked"        bash -c '! git ls-files 2>/dev/null | grep -E "(^|/)\.env($|\.)" | grep -v "\.env\.example"'
 check S7 "Trivy gate unchanged"   grep -q "HIGH,CRITICAL" .github/workflows/security-scan.yml
 check S8 "CI runs signal tests"   grep -q "python-signal-service" .github/workflows/lint.yml
+check S9 "strategy OFF by default" grep -q '_env_bool("STRATEGY_ENABLED", False)' services/strategy-signal-service/app/config.py
+check S10 "long-only by default"  grep -q '_env_bool("STRATEGY_ALLOW_SHORT", False)' services/strategy-signal-service/app/config.py
+check S11 "gateway route /api/strategy" grep -q "/api/strategy/\*\*" services/api-gateway/src/main/resources/application.yml
+check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
-  echo "== Unit suites (Phases 0-6) =="
+  echo "== Unit suites (Phases 0-7) =="
   for svc in eureka-server config-server api-gateway market-data-service execution-service position-service; do
     echo "   running $svc tests..."
     check "U-$svc" "mvn test" mvn -B -ntp -q -f "services/$svc/pom.xml" test
@@ -56,7 +71,7 @@ if [[ $STATIC == 0 ]]; then
   if [[ -n $PX ]]; then
     OID=$(new_id)
     check P2a "submit resting LIMIT BUY" bash -c "curl -sf -XPOST localhost:8082/api/execution/orders -H 'Content-Type: application/json' -d '{\"order_id\":\"$OID\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":$PX,\"quantity\":1}' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"accepted\"] and d[\"resting_quantity\"]==1, d'"
-    check P3a "query order"  bash -c "curl -sf localhost:8082/api/execution/orders/$OID | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"status\"] in (\"NEW\",\"PARTIALLY_FILLED\"), d'"
+    check P3a "query order (source MANUAL)" bash -c "curl -sf localhost:8082/api/execution/orders/$OID | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"status\"] in (\"NEW\",\"PARTIALLY_FILLED\") and d[\"source\"]==\"MANUAL\", d'"
     check P3b "cancel order" bash -c "curl -sf -XPOST localhost:8082/api/execution/orders/$OID/cancel >/dev/null && curl -sf localhost:8082/api/execution/orders/$OID | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"status\"]==\"CANCELLED\"'"
     check P3c "order book endpoint" curl -sf localhost:8082/api/execution/book/BTC-USD
   else
@@ -96,6 +111,57 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   fi
   AFTER=$(psql_exec "select count(*) from orders")
   check P6h "signals placed no orders" test -n "$BEFORE" -a "$BEFORE" = "$AFTER"
+
+  # Phase 7: strategy runner, durable history, source tag, bulk fills, fill-id keys
+  ENABLED=$(curl -sf localhost:8084/api/strategy/status | j 'print(str(d["enabled"]).lower())' 2>/dev/null || echo "")
+  check P7a "strategy status" bash -c "curl -sf localhost:8084/api/strategy/status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"mode\"] in (\"LONG_ONLY\",\"LONG_SHORT\") and d[\"symbols\"], d; print(\"enabled\", d[\"enabled\"], d[\"mode\"])'"
+  check P7b "through gateway" curl -sf localhost:8080/api/strategy/status
+  B7=$(psql_exec "select count(*) from orders")
+  check P7c "dry run decides, sends nothing" bash -c "curl -sf -XPOST 'localhost:8084/api/strategy/run-once?dry_run=true' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d and d[0][\"decision\"] in (\"HOLD\",\"SKIP\",\"DRY_RUN\"), d; print(d[0][\"decision\"], d[0][\"reason\"])'"
+  A7=$(psql_exec "select count(*) from orders")
+  check P7d "dry run placed no orders" test -n "$B7" -a "$B7" = "$A7"
+  if [[ $ENABLED == false ]]; then
+    check P7e "live run refused while OFF" bash -c '[ "$(curl -s -o /dev/null -w %{http_code} -XPOST "localhost:8084/api/strategy/run-once?dry_run=false")" = 409 ]'
+  else
+    rec "P7e live run refused while OFF" SKIP "runner is ON in this stack"
+  fi
+  check P7f "decisions saved"  bash -c "curl -sf 'localhost:8084/api/strategy/decisions?limit=3' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d and d[0][\"reason\"], d'"
+  check P7g "signal history on disk" bash -c "test -s services/strategy-signal-service/data/ledgerbull-signals.db && curl -sf 'localhost:8084/api/signals/BTC-USD/history?limit=2' | python3 -c 'import json,sys; assert json.load(sys.stdin)'"
+  if [[ -n $PX ]]; then
+    OID3=$(new_id)
+    check P7h "order tagged source STRATEGY" bash -c "curl -sf -XPOST localhost:8082/api/execution/orders -H 'Content-Type: application/json' -d '{\"order_id\":\"$OID3\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":$PX,\"quantity\":1,\"source\":\"STRATEGY\"}' >/dev/null && curl -sf localhost:8082/api/execution/orders/$OID3 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"source\"]==\"STRATEGY\", d' && curl -sf -XPOST localhost:8082/api/execution/orders/$OID3/cancel >/dev/null"
+  fi
+  check P7i "bad source rejected" bash -c '[ "$(curl -s -o /dev/null -w %{http_code} -XPOST localhost:8082/api/execution/orders -H "Content-Type: application/json" -d "{\"order_id\":\"$(date +%s%3N)7\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"MARKET\",\"quantity\":1,\"source\":\"BOT\"}")" = 400 ]'
+  check P7j "bulk fills endpoint" bash -c "curl -sf 'localhost:8082/api/execution/fills?after_id=0&limit=5' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d)=={\"fills\",\"next_after_id\",\"has_more\"}, d; assert all(\"id\" in f and \"taker_side\" in f for f in d[\"fills\"]), d'"
+  sleep 6  # one ingestion poll
+  LEGACY=$(psql_pos "select count(*) from processed_fills where execution_fill_id is null")
+  check P7k "trade records keyed by fill id" test "$LEGACY" = 0
+
+  if [[ $PIPELINE == 1 && -n $PX ]]; then
+    echo "   (pipeline) restarting the signal service with the runner ON and test hooks..."
+    # AUTO_RUN=false: the timer loop never trades on real signals during the test; only the
+    # forced signals below place orders.
+    STRATEGY_ENABLED=true STRATEGY_AUTO_RUN=false STRATEGY_TEST_HOOKS=true STRATEGY_COOLDOWN_SECONDS=0 tools/stack.sh restart-signal >/dev/null
+    N0=$(net_pos)
+    ASK=$(curl -sf localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*1.002,2))')
+    BID=$(curl -sf localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*0.998,2))')
+    post_order "{\"order_id\":\"$(new_id)\",\"symbol\":\"BTC-USD\",\"side\":\"SELL\",\"type\":\"LIMIT\",\"price\":$ASK,\"quantity\":1}" >/dev/null
+    check P7l "runner BUY: signal -> order -> fill" bash -c "curl -sf -XPOST 'localhost:8084/api/strategy/run-once?signal_override=BUY' | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; assert d[\"decision\"]==\"ORDER\" and d[\"side\"]==\"BUY\" and d[\"order_result\"]==\"ACCEPTED\" and d[\"filled_qty\"]==1, d; print(d[\"order_id\"])' > /tmp/lb_p7_oid && curl -sf localhost:8082/api/execution/orders/\$(cat /tmp/lb_p7_oid) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"source\"]==\"STRATEGY\" and d[\"status\"]==\"FILLED\", d'"
+    check P7m "position picked up the BUY" wait_net "$((N0 + 1))"
+    post_order "{\"order_id\":\"$(new_id)\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":$BID,\"quantity\":1}" >/dev/null
+    check P7n "runner SELL closes it" bash -c "curl -sf -XPOST 'localhost:8084/api/strategy/run-once?signal_override=SELL' | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; assert d[\"decision\"]==\"ORDER\" and d[\"side\"]==\"SELL\" and d[\"filled_qty\"]==1, d'"
+    check P7o "position back to start" wait_net "$N0"
+    if [[ $N0 -le 0 ]]; then
+      check P7p "long-only: SELL with nothing held is skipped" bash -c "curl -sf -XPOST 'localhost:8084/api/strategy/run-once?signal_override=SELL' | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; assert d[\"decision\"]==\"SKIP\" and \"long-only\" in d[\"reason\"], d'"
+    else
+      rec "P7p long-only SELL skip" SKIP "BTC net is $N0 (not flat), rule covered by pytest"
+    fi
+    echo "   (pipeline) restarting the signal service with the runner OFF..."
+    env -u STRATEGY_ENABLED -u STRATEGY_TEST_HOOKS -u STRATEGY_COOLDOWN_SECONDS -u STRATEGY_AUTO_RUN tools/stack.sh restart-signal >/dev/null
+    check P7q "runner OFF again" bash -c "curl -sf localhost:8084/api/strategy/status | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"test_hooks\"] is False'"
+  elif [[ $PIPELINE == 1 ]]; then
+    rec "P7l-q pipeline" SKIP "no live price"
+  fi
 fi
 
 echo

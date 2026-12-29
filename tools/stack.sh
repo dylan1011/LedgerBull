@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull: start / stop / check the whole stack (Phases 0-6) on Linux or a GitHub Codespace.
+# LedgerBull: start / stop / check the whole stack (Phases 0-7) on Linux or a GitHub Codespace.
 # The original scripts/stack-up.sh is gitignored and lives only on the author's Mac; this is the
 # committed equivalent for fresh machines.
 #
@@ -7,6 +7,11 @@
 #   tools/stack.sh status    show which ports answer
 #   tools/stack.sh down      stop the apps (keeps Docker volumes)
 #   tools/stack.sh logs NAME tail one log (engine, eureka, execution, position, gateway, signal)
+#   tools/stack.sh restart-signal   restart only the Python service (picks up STRATEGY_* env)
+#
+# The strategy runner is OFF by default. To let it trade (paper orders through execution):
+#   STRATEGY_ENABLED=true tools/stack.sh restart-signal
+# Add STRATEGY_ALLOW_SHORT=true to allow short positions (default is long-only).
 #
 # Startup order matters (docs/PROJECT.md §13): databases -> engine -> execution -> position.
 set -euo pipefail
@@ -41,8 +46,11 @@ start_bg() { # name logfile command...
 jar_of() { ls "services/$1/target/"*.jar 2>/dev/null | grep -v plain | head -1; }
 
 build_java() {
-  local svc=$1
-  if [[ -z "$(jar_of "$svc")" || "${REBUILD:-0}" == 1 ]]; then
+  local svc=$1 jar
+  jar=$(jar_of "$svc")
+  # Rebuild when there is no jar, when asked, or when any source file is newer than the jar
+  # (otherwise new code, like a Phase 7 patch, would run on an old jar).
+  if [[ -z "$jar" || "${REBUILD:-0}" == 1 || -n "$(find "services/$svc/src" "services/$svc/pom.xml" -newer "$jar" -print -quit)" ]]; then
     say "Building $svc (first time takes a few minutes)"
     mvn -B -ntp -q -DskipTests -f "services/$svc/pom.xml" package
   fi
@@ -105,13 +113,25 @@ up() {
   start_bg gateway java -jar "$(jar_of api-gateway)"
   wait_port gateway 8080 180
 
-  say "7/7 Strategy-signal service (Phase 6)"
+  say "7/7 Strategy-signal service + strategy runner (Phases 6-7)"
   build_signal
+  start_signal
+
+  say "Stack is up. Signals need about 60 minutes of live data before they show OK."
+}
+
+start_signal() {
   start_bg signal env -C services/strategy-signal-service venv/bin/uvicorn app.main:app_factory \
     --factory --host 0.0.0.0 --port 8084
   wait_port signal 8084 60
+  say "Strategy runner: STRATEGY_ENABLED=${STRATEGY_ENABLED:-false} STRATEGY_ALLOW_SHORT=${STRATEGY_ALLOW_SHORT:-false}"
+}
 
-  say "Stack is up. Signals need about 60 minutes of live data before they show OK."
+restart_signal() {
+  if [[ -f "$LOGS/signal.pid" ]]; then kill "$(cat "$LOGS/signal.pid")" 2>/dev/null || true; rm -f "$LOGS/signal.pid"; fi
+  for _ in $(seq 20); do (echo >/dev/tcp/127.0.0.1/8084) 2>/dev/null || break; sleep 0.5; done
+  build_signal
+  start_signal
 }
 
 status() {
@@ -134,5 +154,6 @@ case "${1:-}" in
   status) status ;;
   down) down ;;
   logs) tail -n 80 -f "$LOGS/${2:?name}.log" ;;
-  *) echo "usage: tools/stack.sh up|status|down|logs NAME"; exit 2 ;;
+  restart-signal) restart_signal ;;
+  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal"; exit 2 ;;
 esac

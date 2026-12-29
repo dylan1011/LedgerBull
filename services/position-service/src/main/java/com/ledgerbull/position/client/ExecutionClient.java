@@ -1,14 +1,10 @@
 package com.ledgerbull.position.client;
 
+import com.ledgerbull.position.client.dto.ExecutionFillPage;
 import com.ledgerbull.position.client.dto.ExecutionIngestFill;
-import com.ledgerbull.position.client.dto.ExecutionOrderDetail;
-import com.ledgerbull.position.client.dto.ExecutionOrderFill;
-import com.ledgerbull.position.client.dto.ExecutionOrderPage;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -19,8 +15,9 @@ import org.springframework.web.client.RestClientException;
 public class ExecutionClient {
 
     private static final Logger log = LoggerFactory.getLogger(ExecutionClient.class);
-    private static final int PAGE_SIZE = 50;
-    private static final List<String> ORDER_STATUSES_WITH_FILLS = List.of("FILLED", "PARTIALLY_FILLED");
+    static final int PAGE_SIZE = 500;
+    /** Bound one poll: at most this many pages (100k trade records); the next poll continues. */
+    static final int MAX_PAGES_PER_POLL = 200;
 
     private final RestClient executionRestClient;
 
@@ -29,35 +26,37 @@ public class ExecutionClient {
     }
 
     /**
-     * Fetches all fills from execution via its REST API, ordered by fill created_at ascending
-     * so FIFO replay can follow trade chronology. Marks execution unreachable on connection errors.
+     * Reads trade records with execution fill id greater than {@code afterId} through the bulk
+     * endpoint, one HTTP call per page of {@value #PAGE_SIZE} (no per-order calls). Sorted by
+     * created_at, then id, so FIFO replay follows trade time. Marks execution unreachable on
+     * connection errors.
      */
-    public ExecutionFillsFetchResult fetchAllFills() {
+    public ExecutionFillsFetchResult fetchFillsAfter(long afterId) {
         try {
-            Set<String> orderIds = new LinkedHashSet<>();
-            for (String status : ORDER_STATUSES_WITH_FILLS) {
-                orderIds.addAll(listOrderIds(status));
-            }
-
             List<ExecutionIngestFill> fills = new ArrayList<>();
-            for (String orderId : orderIds) {
-                ExecutionOrderDetail detail = fetchOrder(orderId);
-                if (detail != null && detail.fills() != null) {
-                    for (ExecutionOrderFill fill : detail.fills()) {
-                        fills.add(new ExecutionIngestFill(
-                                fill.taker_order_id(),
-                                fill.maker_order_id(),
-                                fill.symbol(),
-                                fill.price(),
-                                fill.quantity(),
-                                detail.side(),
-                                fill.created_at()));
-                    }
+            long cursor = afterId;
+            for (int page = 0; page < MAX_PAGES_PER_POLL; page++) {
+                final long after = cursor;
+                ExecutionFillPage response = executionRestClient.get()
+                        .uri(uriBuilder -> uriBuilder
+                                .path("/api/execution/fills")
+                                .queryParam("after_id", after)
+                                .queryParam("limit", PAGE_SIZE)
+                                .build())
+                        .retrieve()
+                        .body(ExecutionFillPage.class);
+                if (response == null || response.fills() == null) {
+                    break;
                 }
+                fills.addAll(response.fills());
+                if (!response.has_more() || response.next_after_id() <= cursor) {
+                    break;
+                }
+                cursor = response.next_after_id();
             }
-            fills.sort(Comparator.comparing(
-                    ExecutionIngestFill::created_at,
-                    Comparator.nullsLast(String::compareTo)));
+            fills.sort(Comparator
+                    .comparing(ExecutionIngestFill::created_at, Comparator.nullsLast(String::compareTo))
+                    .thenComparingLong(ExecutionIngestFill::id));
             return ExecutionFillsFetchResult.success(fills);
         } catch (RestClientException ex) {
             log.warn("Execution service unreachable while fetching fills: {}", ex.getMessage());
@@ -65,37 +64,8 @@ public class ExecutionClient {
         }
     }
 
-    private Set<String> listOrderIds(String status) {
-        Set<String> orderIds = new LinkedHashSet<>();
-        int page = 0;
-        int totalPages = 1;
-        while (page < totalPages) {
-            final int pageNum = page;
-            ExecutionOrderPage response = executionRestClient.get()
-                    .uri(uriBuilder -> uriBuilder
-                            .path("/api/execution/orders")
-                            .queryParam("status", status)
-                            .queryParam("page", pageNum)
-                            .queryParam("size", PAGE_SIZE)
-                            .build())
-                    .retrieve()
-                    .body(ExecutionOrderPage.class);
-            if (response == null || response.content() == null) {
-                break;
-            }
-            response.content().stream()
-                    .map(ExecutionOrderDetail::order_id)
-                    .forEach(orderIds::add);
-            totalPages = Math.max(response.total_pages(), 1);
-            page++;
-        }
-        return orderIds;
-    }
-
-    private ExecutionOrderDetail fetchOrder(String orderId) {
-        return executionRestClient.get()
-                .uri("/api/execution/orders/{orderId}", orderId)
-                .retrieve()
-                .body(ExecutionOrderDetail.class);
+    /** Full read from the start. Kept for callers that want everything. */
+    public ExecutionFillsFetchResult fetchAllFills() {
+        return fetchFillsAfter(0L);
     }
 }

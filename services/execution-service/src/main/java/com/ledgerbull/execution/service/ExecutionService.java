@@ -15,14 +15,21 @@ import com.ledgerbull.execution.web.error.OrderDuplicateException;
 import com.ledgerbull.execution.web.error.OrderNotFoundException;
 import com.ledgerbull.execution.web.error.OrderValidationException;
 import com.ledgerbull.execution.web.dto.BookResponse;
+import com.ledgerbull.execution.web.dto.FillPageResponse;
+import com.ledgerbull.execution.web.dto.FillRecordResponse;
 import com.ledgerbull.execution.web.dto.OrderDetailResponse;
 import com.ledgerbull.execution.web.dto.OrderPageResponse;
 import com.ledgerbull.execution.web.dto.OrderRequest;
 import com.ledgerbull.execution.web.dto.SubmitOrderResponse;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 
@@ -30,6 +37,7 @@ import org.springframework.stereotype.Service;
 public class ExecutionService {
 
     private static final Logger log = LoggerFactory.getLogger(ExecutionService.class);
+    public static final int MAX_FILL_PAGE = 1000;
 
     private final OrderValidationService validationService;
     private final MatchingEngineClient engineClient;
@@ -109,6 +117,7 @@ public class ExecutionService {
         entity.setFilledQuantity(0L);
         entity.setRemainingQuantity(validated.quantity());
         entity.setStatus("NEW");
+        entity.setSource(validated.source());
         return orderRepository.save(entity);
     }
 
@@ -183,6 +192,45 @@ public class ExecutionService {
             return orderRepository.findByStatus(status.trim(), pageable);
         }
         return orderRepository.findAll(pageable);
+    }
+
+    /**
+     * Bulk fill read for position-service: fills with id greater than {@code afterId}, oldest
+     * first, at most {@code limit}. Two queries per page (fills, then their taker orders), no
+     * per-order calls. The caller pages with {@code next_after_id} while {@code has_more}.
+     */
+    public FillPageResponse listFillsAfter(long afterId, int limit) {
+        if (afterId < 0) {
+            throw new OrderValidationException("after_id must be 0 or more");
+        }
+        if (limit < 1 || limit > MAX_FILL_PAGE) {
+            throw new OrderValidationException("limit must be 1.." + MAX_FILL_PAGE);
+        }
+        // Ask for one extra row to know whether another page exists.
+        List<FillEntity> rows = fillRepository.findByIdGreaterThanOrderByIdAsc(afterId, PageRequest.of(0, limit + 1));
+        boolean hasMore = rows.size() > limit;
+        List<FillEntity> page = hasMore ? rows.subList(0, limit) : rows;
+
+        Set<Long> orderRefIds = page.stream().map(FillEntity::getOrderRefId).collect(Collectors.toSet());
+        Map<Long, OrderEntity> ordersById = orderRepository.findAllById(orderRefIds).stream()
+                .collect(Collectors.toMap(OrderEntity::getId, Function.identity()));
+
+        List<FillRecordResponse> fills = page.stream()
+                .map(fill -> {
+                    OrderEntity taker = ordersById.get(fill.getOrderRefId());
+                    return new FillRecordResponse(
+                            fill.getId(),
+                            fill.getTakerOrderId(),
+                            fill.getMakerOrderId(),
+                            fill.getSymbol(),
+                            PriceConverter.fromTicks(fill.getFillPrice()),
+                            fill.getFillQuantity(),
+                            taker == null ? null : taker.getSide(),
+                            fill.getCreatedAt().toString());
+                })
+                .toList();
+        long nextAfterId = page.isEmpty() ? afterId : page.get(page.size() - 1).getId();
+        return new FillPageResponse(fills, nextAfterId, hasMore);
     }
 
     public BookResponse queryBook(String symbol) {

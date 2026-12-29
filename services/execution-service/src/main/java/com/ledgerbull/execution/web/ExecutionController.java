@@ -2,6 +2,7 @@ package com.ledgerbull.execution.web;
 
 import com.ledgerbull.execution.service.ExecutionService;
 import com.ledgerbull.execution.web.dto.BookResponse;
+import com.ledgerbull.execution.web.dto.FillPageResponse;
 import com.ledgerbull.execution.web.dto.OrderDetailResponse;
 import com.ledgerbull.execution.web.dto.OrderPageResponse;
 import com.ledgerbull.execution.web.dto.OrderRequest;
@@ -48,6 +49,14 @@ public class ExecutionController {
     @PostMapping("/orders/{orderId}/cancel")
     public ResponseEntity<OrderDetailResponse> cancelOrder(@PathVariable String orderId) {
         return ResponseEntity.ok(executionService.cancelOrder(orderId));
+    }
+
+    /** Bulk trade-record read for position-service (replaces list-orders then get-each). */
+    @GetMapping("/fills")
+    public FillPageResponse listFills(
+            @RequestParam(name = "after_id", defaultValue = "0") long afterId,
+            @RequestParam(defaultValue = "500") int limit) {
+        return executionService.listFillsAfter(afterId, limit);
     }
 
     @GetMapping("/book/{symbol}")

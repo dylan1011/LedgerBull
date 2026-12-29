@@ -24,7 +24,7 @@ spring:
             - id: strategy-signal-service
               uri: ${SIGNAL_SERVICE_URL:http://localhost:8084}
               predicates:
-                - Path=/api/signals/**
+                - Path=/api/signals/**,/api/strategy/**
 eureka:
   client:
     service-url:

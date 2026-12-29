@@ -14,6 +14,7 @@ public record OrderDetailResponse(
         String status,
         String created_at,
         String updated_at,
+        String source,
         List<OrderFillResponse> fills) {
 
     public OrderDetailResponse withoutFills() {
@@ -29,6 +30,7 @@ public record OrderDetailResponse(
                 status,
                 created_at,
                 updated_at,
+                source,
                 List.of());
     }
 }

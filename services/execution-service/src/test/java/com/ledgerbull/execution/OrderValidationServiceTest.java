@@ -98,4 +98,27 @@ class OrderValidationServiceTest {
                 new OrderRequest("2", "BTC-USD", "BUY", "MARKET", null, 3L));
         assertEquals(0L, validated.priceTicks());
     }
+
+    @Test
+    void sourceDefaultsToManual() {
+        ValidatedOrder validated = validationService.validate(
+                new OrderRequest("3", "BTC-USD", "BUY", "MARKET", null, 1L));
+        assertEquals("MANUAL", validated.source());
+    }
+
+    @Test
+    void sourceStrategyIsAcceptedCaseInsensitive() {
+        ValidatedOrder validated = validationService.validate(
+                new OrderRequest("4", "BTC-USD", "BUY", "MARKET", null, 1L, " strategy "));
+        assertEquals("STRATEGY", validated.source());
+    }
+
+    @Test
+    void rejectsUnknownSource() {
+        OrderValidationException ex = assertThrows(
+                OrderValidationException.class,
+                () -> validationService.validate(
+                        new OrderRequest("5", "BTC-USD", "BUY", "MARKET", null, 1L, "BOT")));
+        assertEquals("source must be MANUAL or STRATEGY", ex.getMessage());
+    }
 }

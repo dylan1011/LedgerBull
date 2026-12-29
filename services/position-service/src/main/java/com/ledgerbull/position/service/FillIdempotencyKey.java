@@ -1,19 +1,26 @@
 package com.ledgerbull.position.service;
 
 /**
- * Builds idempotency keys for fills ingested from execution's REST API.
+ * Idempotency keys for trade records ingested from execution.
  *
- * <p>Execution's {@code OrderFillResponse} does not expose the internal fill {@code id}, so we use a
- * composite key: taker + maker + symbol + price ticks + quantity. Two legitimately identical fills
- * could collide; exposing fill {@code id} from execution would be the stronger fix.
+ * <p>Since Phase 7 the key is execution's own fill id ({@code fill:<id>}), so two trade records
+ * with the same taker, maker, price and quantity stay two records. The old composite key
+ * ({@code composite:...}) is still built so rows saved before Phase 7 can be upgraded in place
+ * instead of being counted twice.
  */
 public final class FillIdempotencyKey {
 
+    private static final String FILL_PREFIX = "fill:";
     private static final String COMPOSITE_PREFIX = "composite:";
 
     private FillIdempotencyKey() {
     }
 
+    public static String fromExecutionFillId(long executionFillId) {
+        return FILL_PREFIX + executionFillId;
+    }
+
+    /** Pre-Phase 7 key. Only used to find and upgrade legacy rows. */
     public static String fromComposite(
             String takerOrderId,
             String makerOrderId,

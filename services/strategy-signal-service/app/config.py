@@ -35,12 +35,28 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number, got {value!r}") from exc
 
 
-def _env_symbols() -> tuple[str, ...]:
-    raw = _env_str("SIGNAL_SYMBOLS", "BTC-USD,ETH-USD")
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value in (None, ""):
+        return default
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
+def _symbols(name: str, default: str) -> tuple[str, ...]:
+    raw = _env_str(name, default)
     symbols = tuple(s.strip().upper() for s in raw.split(",") if s.strip())
     if not symbols:
-        raise ValueError("SIGNAL_SYMBOLS must name at least one symbol")
+        raise ValueError(f"{name} must name at least one symbol")
     return symbols
+
+
+def _env_symbols() -> tuple[str, ...]:
+    return _symbols("SIGNAL_SYMBOLS", "BTC-USD,ETH-USD")
 
 
 @dataclass(frozen=True)
@@ -73,6 +89,27 @@ class Settings:
     redis_ttl_seconds: int = field(default_factory=lambda: _env_int("SIGNAL_REDIS_TTL_SECONDS", 120))
     history_ring_size: int = field(default_factory=lambda: _env_int("SIGNAL_HISTORY_RING_SIZE", 500))
 
+    # Durable signal and decision history (Phase 7). SQLite file, created on first start.
+    db_path: str = field(default_factory=lambda: _env_str("SIGNAL_DB_PATH", "data/ledgerbull-signals.db"))
+    retention_days: int = field(default_factory=lambda: _env_int("SIGNAL_RETENTION_DAYS", 30))
+
+    # Strategy runner (Phase 7). OFF by default: nothing trades until STRATEGY_ENABLED=true.
+    strategy_enabled: bool = field(default_factory=lambda: _env_bool("STRATEGY_ENABLED", False))
+    strategy_symbols: tuple[str, ...] = field(default_factory=lambda: _symbols("STRATEGY_SYMBOLS", "BTC-USD"))
+    strategy_allow_short: bool = field(default_factory=lambda: _env_bool("STRATEGY_ALLOW_SHORT", False))
+    strategy_order_quantity: int = field(default_factory=lambda: _env_int("STRATEGY_ORDER_QUANTITY", 1))
+    strategy_max_position: int = field(default_factory=lambda: _env_int("STRATEGY_MAX_POSITION", 5))
+    strategy_min_confidence: float = field(default_factory=lambda: _env_float("STRATEGY_MIN_CONFIDENCE", 0.3))
+    strategy_cooldown_seconds: int = field(default_factory=lambda: _env_int("STRATEGY_COOLDOWN_SECONDS", 300))
+    strategy_max_orders_per_hour: int = field(default_factory=lambda: _env_int("STRATEGY_MAX_ORDERS_PER_HOUR", 6))
+    # false = the runner only acts on POST /api/strategy/run-once, never on its own timer.
+    strategy_auto_run: bool = field(default_factory=lambda: _env_bool("STRATEGY_AUTO_RUN", True))
+    # Lets run-once take a forced signal. For the live pipeline check only; never on in normal runs.
+    strategy_test_hooks: bool = field(default_factory=lambda: _env_bool("STRATEGY_TEST_HOOKS", False))
+    execution_url: str = field(default_factory=lambda: _env_str("EXECUTION_URL", "http://localhost:8082"))
+    position_url: str = field(default_factory=lambda: _env_str("POSITION_URL", "http://localhost:8083"))
+    trading_timeout_seconds: float = field(default_factory=lambda: _env_float("TRADING_TIMEOUT_SECONDS", 3.0))
+
     def __post_init__(self) -> None:
         if not 0.5 < self.buy_threshold <= 1.0:
             raise ValueError("SIGNAL_BUY_THRESHOLD must be in (0.5, 1.0]")
@@ -84,3 +121,16 @@ class Settings:
             raise ValueError("SIGNAL_MIN_BARS must be at least 40 (features need a 30-bar warm-up)")
         if not 1 <= self.history_minutes <= 1440:
             raise ValueError("SIGNAL_HISTORY_MINUTES must be 1..1440 (market-data history limit)")
+        unknown = [s for s in self.strategy_symbols if s not in self.symbols]
+        if unknown:
+            raise ValueError(f"STRATEGY_SYMBOLS must be a subset of SIGNAL_SYMBOLS, unknown: {unknown}")
+        if self.strategy_order_quantity < 1:
+            raise ValueError("STRATEGY_ORDER_QUANTITY must be at least 1")
+        if self.strategy_max_position < self.strategy_order_quantity:
+            raise ValueError("STRATEGY_MAX_POSITION must be at least STRATEGY_ORDER_QUANTITY")
+        if not 0.0 <= self.strategy_min_confidence <= 1.0:
+            raise ValueError("STRATEGY_MIN_CONFIDENCE must be in [0.0, 1.0]")
+        if self.strategy_cooldown_seconds < 0 or self.strategy_max_orders_per_hour < 1:
+            raise ValueError("STRATEGY_COOLDOWN_SECONDS must be >= 0 and STRATEGY_MAX_ORDERS_PER_HOUR >= 1")
+        if self.retention_days < 1:
+            raise ValueError("SIGNAL_RETENTION_DAYS must be at least 1")

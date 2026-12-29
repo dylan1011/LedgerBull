@@ -19,7 +19,7 @@
 | 4 | Positions and profit (net position, FIFO realized PnL, live unrealized PnL, query endpoints) | ✅ Done |
 | 5 | Risk engine — pre-trade checks (5A/5B), post-trade monitor (5E), loss-limit kill switch (5F) | ✅ Done |
 | 6 | AI/ML signals (Python) | ✅ Done |
-| 7 | Full pipeline (data → decision → execution → risk) | ⬜ Planned |
+| 7 | Full pipeline (data → decision → execution → risk) | ✅ Done |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ⬜ Planned |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ⬜ Planned |
 | 10 | Observability (metrics, tracing, logs, alerts) | ⬜ Planned |
@@ -44,7 +44,7 @@ Full documents live in the [`docs/`](docs/) folder:
 **Languages and frameworks**
 - **C++17** — the matching engine core (fast, no garbage collector on the hot path).
 - **Java 21 + Spring Boot 3.x** — the web services (execution, positions, market data, gateway).
-- **Python** — the Phase 6 strategy-signal service (FastAPI, NumPy, scikit-learn). More Python (risk, strategies) is planned for later phases.
+- **Python** — the strategy-signal service: Phase 6 signals (FastAPI, NumPy, scikit-learn) and the Phase 7 strategy runner, with SQLite for durable signal and decision history.
 
 **Data**
 - **PostgreSQL 16** — saves orders and fills; a separate database saves positions and lots.
@@ -134,7 +134,15 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - New `strategy-signal-service` (FastAPI, port 8084) reads recent prices through the market-data API, builds 1-minute bars and features (returns, moving-average gap, RSI, volatility, z-score), and scores each symbol with a logistic-regression model trained walk-forward on the last day of data.
 - The model is only used when it clearly beats a simple baseline on held-out data; otherwise the rule-based baseline is used, and every response says which one and shows the accuracy numbers.
 - Fail-closed: if market data is missing, too short or stale, the signal is `UNAVAILABLE` with a reason, never a made-up HOLD. The latest signal is also cached in Redis at `signal:latest:{symbol}`.
-- Signals are information only. Turning signals into orders is Phase 7.
+- Scoring itself never places orders. Turning signals into orders is the Phase 7 runner below.
+
+**Phase 7 — Full pipeline (data → decision → execution → risk).**
+- A strategy runner inside `strategy-signal-service` reads each fresh signal, decides, and sends a MARKET order **through execution-service**, so every pre-trade check and the kill switch still decide last. It never talks to the matching engine.
+- **Off by default.** Nothing trades until `STRATEGY_ENABLED=true`. While off, `POST /api/strategy/run-once` is a dry run and a live run is refused (409).
+- **Long-only by default.** A SELL only sells what you hold. `STRATEGY_ALLOW_SHORT=true` allows going short, down to `-STRATEGY_MAX_POSITION`.
+- Its own guards before any order: signal must be OK, not an anomaly, not HOLD, and confident enough; position must be readable (fail closed) and the symbol not killed; a cooldown and an hourly order cap stop churning.
+- Every decision (HOLD, SKIP, ORDER, DRY_RUN) is saved with its reason, and every signal is saved too. Both survive restarts (SQLite). Orders carry `source: STRATEGY` (manual orders are `MANUAL`).
+- Position-service fixes that came with it: one bulk read of trade records instead of one call per order, trade records keyed by execution's own fill id (identical trades no longer merge), and short lots with correct realized PnL when a short is covered.
 
 ---
 
@@ -186,7 +194,7 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   ├── risk-service/              # empty placeholder — risk logic actually
 │   │                              #   lives in execution-service (pre-trade)
 │   │                              #   and position-service (post-trade)
-│   ├── strategy-signal-service/   # Phase 6 signals, Python     [built]
+│   ├── strategy-signal-service/   # Phase 6-7 signals + runner, Python [built]
 │   └── alert-service/             # alerts                     [planned]
 ├── frontend/                      # Next.js dashboard          [scaffolded]
 ├── .trivyignore                   # documented CVE suppressions
