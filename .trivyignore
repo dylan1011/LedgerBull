@@ -42,3 +42,14 @@ CVE-2026-47884
 CVE-2026-47889
 CVE-2026-59282
 CVE-2026-59284
+CVE-2026-59313
+CVE-2026-47890
+
+# pebble (Go stdlib) CVEs in /usr/bin/pebble shipped inside the eclipse-temurin:21-jre base image.
+# NOT in LedgerBull code or our Java deps; fixable only by a rebuilt Temurin base. Re-scan and
+# remove when the base is bumped. Reviewed: 2026-12-28.
+CVE-2026-97044
+CVE-2026-97048
+CVE-2026-97049
+CVE-2026-97050
+CVE-2026-97053

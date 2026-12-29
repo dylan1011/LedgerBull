@@ -63,7 +63,7 @@ jobs:
           SINCE=""
           if [ "${{ github.event_name }}" = "pull_request" ]; then SINCE="${{ github.event.pull_request.base.sha }}"; fi
           if [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then SINCE="${{ github.event.before }}"; fi
-          echo "Scanning ${SINCE:+commits since $SINCE}${SINCE:-full history}"
+          if [ -n "$SINCE" ]; then echo "Scanning commits since $SINCE"; else echo "Scanning full history"; fi
           docker run --rm -v "${{ github.workspace }}:/repo" \
             trufflesecurity/trufflehog:3.95.8 \
-            git file:///repo ${SINCE:+--since-commit "$SINCE"} --results=verified,unknown --fail
+            git file:///repo ${SINCE:+--since-commit "$SINCE"} --branch "${{ github.event.pull_request.head.sha || github.sha }}" --results=verified,unknown --fail
