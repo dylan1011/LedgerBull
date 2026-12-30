@@ -1,36 +1,38 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# LedgerBull web
 
-## Getting Started
+The LedgerBull website: an overview page, the API docs (`/docs`) and a help center (`/help`).
+Next.js (App Router) + TypeScript + Tailwind CSS v4.
 
-First, run the development server:
+## Run it
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm ci
+npm run dev      # http://localhost:3000
+npm run build    # production build
+npm run lint
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Theme
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+All design tokens live in one place, `src/app/globals.css` (`:root`): colors, spacing, radii,
+shadows and motion. Change a token there and the whole site follows.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Token | Value | Use |
+|-------|-------|-----|
+| `--lb-canvas` | `#FBF7F0` | Page background (warm cream) |
+| `--lb-surface` | `#FFFDF9` | Cards |
+| `--lb-ink` | `#1E2430` | Text (14.6:1 on canvas) |
+| `--lb-ink-muted` | `#545B68` | Secondary text (6.4:1) |
+| `--lb-primary` | `#1D4F9C` | Harbor Blue: buttons, links (7.4:1; white on it 7.9:1) |
+| `--lb-accent` | `#F0795A` | Sunrise Coral: rules, bars, fills only (never as text) |
+| `--lb-up` / `--lb-down` | `#13774A` / `#B23A2E` | Market up / down (5.2:1 / 5.6:1) |
 
-## Learn More
+Fonts: Bricolage Grotesque (headings), Instrument Sans (UI), JetBrains Mono (prices, ids, code).
 
-To learn more about Next.js, take a look at the following resources:
+Signature details:
+- **Ledger double rule** (`.ledger-rule`): the coral double underline accountants draw under a final total; marks key words and the current page.
+- **Ink-stamp buttons** (`.btn`): a hard offset shadow the button presses into on click.
+- **Depth meter** (`DepthMeter`): five order-book bars as the live status indicator.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Accessibility: WCAG AA contrast on all text, one visible keyboard focus ring, 44 px touch targets,
+skip link, native `<details>` for the FAQ, and animations turn off with `prefers-reduced-motion`.

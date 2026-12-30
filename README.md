@@ -72,7 +72,7 @@ Every push runs two workflows:
   - **TruffleHog** — scans for leaked secrets (API keys, passwords).
   - *(OWASP Dependency-Check was removed because its NVD feed was too slow/unreliable in CI; Trivy covers dependency CVEs.)*
 
-**Planned for later phases** (listed to show the plan, not yet built): Prometheus, Grafana, Zipkin, Loki (Phase 10); Kubernetes + Helm (scaling). A Next.js + TypeScript + Tailwind frontend is scaffolded.
+**Planned for later phases** (listed to show the plan, not yet built): Prometheus, Grafana, Zipkin, Loki (Phase 10); Kubernetes + Helm (scaling). The Next.js + TypeScript + Tailwind website has an overview page, API docs and a help center.
 
 ---
 
@@ -212,7 +212,7 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   │                              #   and position-service (post-trade)
 │   ├── strategy-signal-service/   # Phase 6-7 signals + runner, Python [built]
 │   └── alert-service/             # alerts                     [planned]
-├── frontend/                      # Next.js dashboard          [scaffolded]
+├── frontend/                      # Next.js site: overview, docs, help [built]
 ├── .trivyignore                   # documented CVE suppressions
 └── README.md
 ```
