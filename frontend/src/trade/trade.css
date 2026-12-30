@@ -1,0 +1,598 @@
+/* ==========================================================================
+   LedgerBull trading screen tokens (light + dark). Scoped to .lbt so the
+   marketing pages keep their own warm theme.
+   Contrast checked (WCAG AA, normal text):
+   light  text 16.3, muted 5.8, up 4.9, down 5.0, primary 7.9, white on primary 7.9
+   dark   text 16.4, muted 6.8, up 8.1, down 5.5, primary-ink 8.9, white on primary 5.5
+   Coral is the LedgerBull signature: it marks the active tab and the ledger
+   rule, never body text.
+   ========================================================================== */
+
+@theme inline {
+  --color-tx-bg: var(--tx-bg);
+  --color-tx-surface: var(--tx-surface);
+  --color-tx-surface2: var(--tx-surface-2);
+  --color-tx-line: var(--tx-border);
+  --color-tx-ink: var(--tx-text);
+  --color-tx-muted: var(--tx-muted);
+  --color-tx-primary: var(--tx-primary);
+  --color-tx-primary-hover: var(--tx-primary-hover);
+  --color-tx-primary-ink: var(--tx-primary-ink);
+  --color-tx-primary-tint: var(--tx-primary-tint);
+  --color-tx-up: var(--tx-up);
+  --color-tx-up-tint: var(--tx-up-tint);
+  --color-tx-down: var(--tx-down);
+  --color-tx-down-tint: var(--tx-down-tint);
+  --color-tx-warn: var(--tx-warn);
+  --color-tx-warn-tint: var(--tx-warn-tint);
+  --color-tx-coral: var(--tx-coral);
+  --font-tx: var(--font-trade), "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+.lbt {
+  --tx-bg: #ffffff;
+  --tx-surface: #f7f8fa;
+  --tx-surface-2: #eef0f3;
+  --tx-border: #e6e8ea;
+  --tx-text: #1e2026;
+  --tx-muted: #5e6673;
+  --tx-primary: #1d4f9c;
+  --tx-primary-hover: #173f7d;
+  --tx-primary-ink: #1d4f9c;
+  --tx-primary-tint: #e5edf9;
+  --tx-up: #077a4f;
+  --tx-up-tint: #e3f4ec;
+  --tx-down: #cf304a;
+  --tx-down-tint: #fbe7ea;
+  --tx-warn: #8a5a00;
+  --tx-warn-tint: #fff3d6;
+  --tx-coral: #f0795a;
+  --tx-shadow: 0 1px 2px rgb(16 24 40 / 0.04), 0 8px 24px -12px rgb(16 24 40 / 0.12);
+  --tx-overlay: rgb(15 18 24 / 0.45);
+  color-scheme: light;
+  background: var(--tx-bg);
+  color: var(--tx-text);
+  font-family: var(--font-tx);
+  font-size: 15px;
+  line-height: 1.5;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+
+.lbt[data-theme="dark"] {
+  --tx-bg: #0b0e11;
+  --tx-surface: #161a1e;
+  --tx-surface-2: #1e2329;
+  --tx-border: #2b3139;
+  --tx-text: #eaecef;
+  --tx-muted: #929aa5;
+  --tx-primary: #3466c4;
+  --tx-primary-hover: #2a57ad;
+  --tx-primary-ink: #8db1f2;
+  --tx-primary-tint: #17233a;
+  --tx-up: #2ebd85;
+  --tx-up-tint: #11291f;
+  --tx-down: #f6465d;
+  --tx-down-tint: #2d151a;
+  --tx-warn: #f0b90b;
+  --tx-warn-tint: #2b2410;
+  --tx-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 12px 32px -16px rgb(0 0 0 / 0.7);
+  --tx-overlay: rgb(0 0 0 / 0.6);
+  color-scheme: dark;
+}
+
+/* Base and component styles sit in Tailwind's layers, so utility classes
+   such as hidden, lg:flex or pl-8 on the same element always win. */
+@layer base {
+  /* The marketing site styles headings, paragraphs and links; reset them here. */
+  .lbt h1,
+  .lbt h2,
+  .lbt h3,
+  .lbt h4 {
+    margin: 0;
+    font-family: inherit;
+    color: inherit;
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+  }
+  .lbt p {
+    margin: 0;
+  }
+  .lbt a,
+  .lbt a:hover {
+    color: inherit;
+  }
+  .lbt table {
+    font-size: inherit;
+  }
+  .lbt th,
+  .lbt td {
+    padding: 0;
+    border: 0;
+    background: none;
+    vertical-align: middle;
+    text-align: inherit;
+    font-weight: inherit;
+  }
+  .lbt :not(pre) > code {
+    background: none;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+  }
+  /* The page behind the app (overscroll, short pages) matches the app theme. */
+  body:has(.lbt) {
+    background: #ffffff;
+  }
+  body:has(.lbt[data-theme="dark"]) {
+    background: #0b0e11;
+  }
+  .lbt :focus-visible {
+    outline: 2px solid var(--tx-primary-ink);
+    outline-offset: 2px;
+    border-radius: 8px;
+  }
+  .lbt button {
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+  }
+  .lbt button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+  .lbt input,
+  .lbt select {
+    font: inherit;
+    color: inherit;
+  }
+
+  /* Every number lines up and never jitters while it updates. */
+  .lbt .num,
+  .lbt table,
+  .lbt input[type="number"] {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+}
+
+@layer components {
+  /* ---------- Building blocks ---------- */
+
+  .tx-card {
+    background: var(--tx-bg);
+    border: 1px solid var(--tx-border);
+    border-radius: 16px;
+  }
+  .lbt[data-theme="dark"] .tx-card {
+    background: var(--tx-surface);
+  }
+
+  .tx-input {
+    width: 100%;
+    min-height: 44px;
+    border: 1px solid var(--tx-border);
+    border-radius: 10px;
+    background: var(--tx-surface);
+    padding: 0 12px;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .lbt[data-theme="dark"] .tx-input {
+    background: var(--tx-surface-2);
+  }
+  .tx-input:hover {
+    border-color: var(--tx-muted);
+  }
+  .tx-input:focus {
+    outline: none;
+    border-color: var(--tx-primary-ink);
+    box-shadow: 0 0 0 3px var(--tx-primary-tint);
+  }
+  .tx-input[aria-invalid="true"] {
+    border-color: var(--tx-down);
+  }
+
+  .tx-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 40px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--tx-border);
+    background: var(--tx-bg);
+    font-weight: 600;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+  }
+  .lbt[data-theme="dark"] .tx-btn {
+    background: var(--tx-surface);
+  }
+  .tx-btn:not(:disabled):hover {
+    background: var(--tx-surface-2);
+  }
+  .tx-btn:not(:disabled):active {
+    transform: translateY(1px);
+  }
+  .tx-btn-primary {
+    background: var(--tx-primary) !important;
+    border-color: var(--tx-primary);
+    color: #fff;
+  }
+  .tx-btn-primary:not(:disabled):hover {
+    background: var(--tx-primary-hover) !important;
+  }
+  .tx-btn-up {
+    background: var(--tx-up) !important;
+    border-color: var(--tx-up);
+    color: #fff;
+  }
+  .lbt[data-theme="dark"] .tx-btn-up {
+    color: #0b0e11;
+  }
+  .tx-btn-down {
+    background: var(--tx-down) !important;
+    border-color: var(--tx-down);
+    color: #fff;
+  }
+
+  /* Signature: the ledger rule, a double coral line under the active tab. */
+  .tx-tab {
+    position: relative;
+    padding: 10px 2px 12px;
+    font-weight: 600;
+    color: var(--tx-muted);
+    background: none;
+    border: 0;
+    white-space: nowrap;
+  }
+  .tx-tab:hover {
+    color: var(--tx-text);
+  }
+  .tx-tab[aria-selected="true"] {
+    color: var(--tx-text);
+  }
+  .tx-tab[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 2px;
+    height: 6px;
+    border-top: 2px solid var(--tx-coral);
+    border-bottom: 2px solid var(--tx-coral);
+  }
+
+  .tx-seg {
+    display: inline-flex;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 999px;
+    background: var(--tx-surface-2);
+  }
+  .tx-seg button {
+    border: 0;
+    background: transparent;
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--tx-muted);
+    min-height: 32px;
+  }
+  .tx-seg button[aria-pressed="true"],
+  .tx-seg button[aria-selected="true"] {
+    background: var(--tx-bg);
+    color: var(--tx-text);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+  }
+  .lbt[data-theme="dark"] .tx-seg button[aria-pressed="true"],
+  .lbt[data-theme="dark"] .tx-seg button[aria-selected="true"] {
+    background: var(--tx-border);
+  }
+
+  .tx-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+
+  /* Order review as a ledger receipt with a torn edge. */
+  .tx-receipt {
+    background: var(--tx-surface);
+    border-radius: 12px 12px 0 0;
+    padding: 16px;
+    position: relative;
+    margin-bottom: 10px;
+  }
+  .tx-receipt::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -8px;
+    height: 8px;
+    background: radial-gradient(circle at 6px 0, var(--tx-surface) 6px, transparent 6.5px) 0 0 / 12px 8px repeat-x;
+  }
+  .lbt[data-theme="dark"] .tx-receipt {
+    background: var(--tx-surface-2);
+  }
+  .lbt[data-theme="dark"] .tx-receipt::after {
+    background: radial-gradient(circle at 6px 0, var(--tx-surface-2) 6px, transparent 6.5px) 0 0 / 12px 8px repeat-x;
+  }
+  .tx-rule {
+    border: 0;
+    border-top: 1px dashed var(--tx-border);
+    margin: 10px 0;
+  }
+
+  .tx-skel {
+    border-radius: 8px;
+    background: linear-gradient(90deg, var(--tx-surface-2) 25%, var(--tx-surface) 50%, var(--tx-surface-2) 75%);
+    background-size: 200% 100%;
+    animation: tx-shimmer 1.3s ease-in-out infinite;
+  }
+  @keyframes tx-shimmer {
+    to {
+      background-position: -200% 0;
+    }
+  }
+
+  .tx-flash-up {
+    animation: tx-flash-up 900ms ease-out;
+  }
+  .tx-flash-down {
+    animation: tx-flash-down 900ms ease-out;
+  }
+  @keyframes tx-flash-up {
+    from {
+      background-color: var(--tx-up-tint);
+    }
+  }
+  @keyframes tx-flash-down {
+    from {
+      background-color: var(--tx-down-tint);
+    }
+  }
+
+  .tx-toast {
+    animation: tx-toast-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes tx-toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+
+  .tx-row:hover {
+    background: var(--tx-surface);
+  }
+  .lbt[data-theme="dark"] .tx-row:hover {
+    background: var(--tx-surface-2);
+  }
+
+  .tx-scroll {
+    /* positioned, so screen-reader-only labels inside stay clipped */
+    position: relative;
+    scrollbar-width: thin;
+    scrollbar-color: var(--tx-border) transparent;
+  }
+}
+
+/* ---------- Learn page animations ---------- */
+@layer components {
+  .lr-draw {
+    stroke-dasharray: 420;
+    stroke-dashoffset: 420;
+    animation: lr-draw 5s ease-in-out infinite;
+  }
+  @keyframes lr-draw {
+    0% {
+      stroke-dashoffset: 420;
+    }
+    70%,
+    100% {
+      stroke-dashoffset: 0;
+    }
+  }
+  /* Shows at a set moment of the 5 s loop: set --at to 0..1 */
+  .lr-pop {
+    opacity: 0;
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: lr-pop 5s ease-out infinite;
+  }
+  @keyframes lr-pop {
+    0%,
+    45% {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+    52% {
+      opacity: 1;
+      transform: scale(1.25);
+    }
+    58%,
+    92% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  .lr-pop-late {
+    animation-name: lr-pop-late;
+  }
+  @keyframes lr-pop-late {
+    0%,
+    62% {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+    68% {
+      opacity: 1;
+      transform: scale(1.25);
+    }
+    74%,
+    92% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  .lr-pop-now {
+    animation-name: lr-pop-now;
+  }
+  @keyframes lr-pop-now {
+    0%,
+    8% {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+    14% {
+      opacity: 1;
+      transform: scale(1.25);
+    }
+    20%,
+    92% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  .lr-pulse {
+    animation: lr-pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes lr-pulse {
+    50% {
+      opacity: 0.35;
+    }
+  }
+  /* An order token travelling through the pre-trade checks */
+  .lr-token {
+    animation: lr-token 6s linear infinite;
+  }
+  @keyframes lr-token {
+    0% {
+      left: 0%;
+      opacity: 0;
+    }
+    5% {
+      opacity: 1;
+    }
+    88% {
+      left: calc(100% - 18px);
+      opacity: 1;
+    }
+    100% {
+      left: calc(100% - 18px);
+      opacity: 0;
+    }
+  }
+  .lr-check {
+    animation: lr-check 6s linear infinite;
+    animation-delay: calc(var(--i) * 0.58s);
+  }
+  @keyframes lr-check {
+    0% {
+      background: var(--tx-surface-2);
+      color: var(--tx-muted);
+    }
+    4%,
+    80% {
+      background: var(--tx-up-tint);
+      color: var(--tx-up);
+    }
+    100% {
+      background: var(--tx-surface-2);
+      color: var(--tx-muted);
+    }
+  }
+  .lr-fill {
+    animation: lr-fill 5s ease-in infinite;
+  }
+  @keyframes lr-fill {
+    0% {
+      width: 5%;
+    }
+    70%,
+    100% {
+      width: 100%;
+    }
+  }
+  .lr-switch {
+    animation: lr-switch 5s steps(1) infinite;
+  }
+  @keyframes lr-switch {
+    0% {
+      background: var(--tx-up);
+    }
+    70%,
+    100% {
+      background: var(--tx-down);
+    }
+  }
+  .lr-knob {
+    animation: lr-knob 5s infinite;
+  }
+  @keyframes lr-knob {
+    0%,
+    68% {
+      left: 22px;
+    }
+    72%,
+    100% {
+      left: 4px;
+    }
+  }
+  .lr-fade {
+    animation: lr-fade 380ms ease-out;
+  }
+  @keyframes lr-fade {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  .lr-type {
+    display: inline-block;
+    overflow: hidden;
+    white-space: nowrap;
+    width: 0;
+    animation: lr-type 1.2s steps(6) 0.2s forwards;
+  }
+  @keyframes lr-type {
+    to {
+      width: 6ch;
+    }
+  }
+  .lr-stagger > * {
+    opacity: 0;
+    animation: lr-fade 300ms ease-out forwards;
+    animation-delay: calc(var(--i) * 180ms);
+  }
+  .tour-spot {
+    transition: all 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lbt *,
+  .lbt *::before,
+  .lbt *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
