@@ -1,0 +1,260 @@
+# LedgerBull Phase 12: the whole system in containers, on one private network.
+#
+#   tools/deploy.sh up        build the images and start everything (dev stack must be down)
+#   tools/deploy.sh status    health of every container
+#   tools/deploy.sh down      stop (data volumes are kept)
+#
+# Only the gateway is published, on 127.0.0.1:8080 (HTTPS) and 127.0.0.1:9080 (metrics).
+# Databases, Redis, Eureka, the engine and the backends are reachable only inside the network.
+# Secrets come from certs/dev-secrets.env (gitignored, made by tools/gen-dev-certs.sh); nothing
+# secret is written in this file. The certs are mounted read-only, and the three services that
+# read a private key run as the user that owns certs/ (LB_UID/LB_GID, set by tools/deploy.sh).
+name: ledgerbull-deploy
+
+x-java: &java
+  restart: unless-stopped
+  mem_limit: 512m
+  env_file: ../certs/dev-secrets.env
+  networks: [ledgerbull]
+
+x-eureka-env: &eureka-env
+  EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://eureka:8761/eureka
+  EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
+  # No trace collector in this stack; no spans are recorded (observability/ is the dev setup).
+  TRACING_SAMPLE_PROBABILITY: "0.0"
+
+services:
+  # ---------------------------------------------------------------- data
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledgerbull
+      POSTGRES_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh (loads certs/dev-secrets.env)}
+      POSTGRES_DB: ledgerbull
+    volumes:
+      - timescale-data:/var/lib/postgresql/data
+      - ../services/market-data-service/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-market-ticks.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgerbull -d ledgerbull"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [ledgerbull]
+
+  postgres:
+    # execution's database, and auth's (created by the init script)
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledgerbull
+      POSTGRES_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      POSTGRES_DB: ledgerbull_execution
+    volumes:
+      - execution-db:/var/lib/postgresql/data
+      - ./postgres-init/01-auth-db.sql:/docker-entrypoint-initdb.d/01-auth-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgerbull -d ledgerbull_execution"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [ledgerbull]
+
+  position-postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledgerbull
+      POSTGRES_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      POSTGRES_DB: ledgerbull_position
+    volumes:
+      - position-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgerbull -d ledgerbull_position"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [ledgerbull]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [ledgerbull]
+
+  # ---------------------------------------------------------------- core
+  eureka:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/eureka-server:${LB_TAG:-local}
+    build: { context: ../services, dockerfile: eureka-server/Dockerfile }
+    healthcheck: &tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8761'"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  engine:
+    image: ${LB_REGISTRY:-ledgerbull}/matching-engine:${LB_TAG:-local}
+    build: { context: ../services/matching-engine }
+    restart: unless-stopped
+    user: "${LB_UID:-1002}:0"
+    environment:
+      LEDGERBULL_ENGINE_LOG_PATH: /data/engine-events.log
+      LEDGERBULL_ENGINE_TLS_CERT: /certs/engine.crt
+      LEDGERBULL_ENGINE_TLS_KEY: /certs/engine.key
+      LEDGERBULL_ENGINE_TLS_CA: /certs/ca.crt
+    volumes:
+      - engine-data:/data
+      - ../certs:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/50051'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [ledgerbull]
+
+  market-data:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/market-data-service:${LB_TAG:-local}
+    build: { context: ../services/market-data-service }
+    environment:
+      <<: *eureka-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://timescaledb:5432/ledgerbull
+      DB_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      SPRING_DATA_REDIS_HOST: redis
+      EUREKA_INSTANCE_HOSTNAME: market-data
+    depends_on:
+      timescaledb: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081'"]
+
+  execution:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/execution-service:${LB_TAG:-local}
+    build: { context: ../services, dockerfile: execution-service/Dockerfile }
+    user: "${LB_UID:-1001}:${LB_GID:-0}"
+    environment:
+      <<: *eureka-env
+      EUREKA_INSTANCE_HOSTNAME: execution
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      REDIS_HOST: redis
+      MATCHING_ENGINE_HOST: engine
+      ENGINE_TLS_ENABLED: "true"
+      ENGINE_TLS_CA: /certs/ca.crt
+      ENGINE_TLS_CLIENT_CERT: /certs/execution-client.crt
+      ENGINE_TLS_CLIENT_KEY: /certs/execution-client.key
+      POSITION_SERVICE_BASE_URL: http://position:8083
+    volumes:
+      - ../certs:/certs:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+      engine: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8082'"]
+
+  position:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/position-service:${LB_TAG:-local}
+    build: { context: ../services, dockerfile: position-service/Dockerfile }
+    environment:
+      <<: *eureka-env
+      EUREKA_INSTANCE_HOSTNAME: position
+      POSITION_DB_HOST: position-postgres
+      POSITION_DB_PORT: "5432"
+      POSITION_DB_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      REDIS_HOST: redis
+      EXECUTION_HOST: execution
+      EXECUTION_PORT: "8082"
+    depends_on:
+      position-postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8083'"]
+
+  auth:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/auth-service:${LB_TAG:-local}
+    build: { context: ../services, dockerfile: auth-service/Dockerfile }
+    environment:
+      AUTH_DB_HOST: postgres
+      AUTH_DB_PORT: "5432"
+      AUTH_DB_PASSWORD: ${DEPLOY_DB_PASSWORD:?run tools/deploy.sh}
+      TRACING_SAMPLE_PROBABILITY: "0.0"
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8085'"]
+
+  signal:
+    image: ${LB_REGISTRY:-ledgerbull}/strategy-signal-service:${LB_TAG:-local}
+    build: { context: ../services/strategy-signal-service }
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: ../certs/dev-secrets.env
+    environment:
+      MARKET_DATA_URL: http://market-data:8081
+      EXECUTION_URL: http://execution:8082
+      POSITION_URL: http://position:8083
+      REDIS_HOST: redis
+      OTEL_SDK_DISABLED: "true"
+    volumes:
+      - signal-data:/app/data
+    depends_on:
+      market-data: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8084'"]
+    networks: [ledgerbull]
+
+  gateway:
+    <<: *java
+    image: ${LB_REGISTRY:-ledgerbull}/api-gateway:${LB_TAG:-local}
+    build: { context: ../services, dockerfile: api-gateway/Dockerfile }
+    user: "${LB_UID:-1001}:${LB_GID:-0}"
+    environment:
+      <<: *eureka-env
+      EUREKA_INSTANCE_HOSTNAME: gateway
+      REDIS_HOST: redis
+      GATEWAY_KEYSTORE: file:/certs/gateway.p12
+      SIGNAL_SERVICE_URL: http://signal:8084
+      AUTH_SERVICE_URL: http://auth:8085
+    volumes:
+      - ../certs:/certs:ro
+    ports:
+      - "127.0.0.1:8080:8080"   # HTTPS API, the only way in
+      - "127.0.0.1:9080:9080"   # metrics (admin port, plain HTTP)
+    depends_on:
+      redis: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+      execution: { condition: service_healthy }
+      position: { condition: service_healthy }
+      auth: { condition: service_healthy }
+    healthcheck:
+      <<: *tcp
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
+
+networks:
+  ledgerbull:
+
+volumes:
+  timescale-data:
+  execution-db:
+  position-db:
+  engine-data:
+  signal-data:

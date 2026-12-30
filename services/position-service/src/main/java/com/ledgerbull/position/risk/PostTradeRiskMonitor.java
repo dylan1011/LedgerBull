@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -44,6 +45,8 @@ public class PostTradeRiskMonitor {
     private final RiskEventRepository riskEventRepository;
     private final SymbolRiskStatusService symbolRiskStatusService;
     private final TransactionTemplate isolatedTx;
+    /** Phase 12: null means the whole history counts (the old behaviour, kept for unit tests). */
+    private final DailyLossWindow lossWindow;
 
     /**
      * key = symbol|eventType → currently considered in-breach from last evaluation.
@@ -60,6 +63,17 @@ public class PostTradeRiskMonitor {
             RiskEventRepository riskEventRepository,
             SymbolRiskStatusService symbolRiskStatusService,
             PlatformTransactionManager transactionManager) {
+        this(limits, riskEventRepository, symbolRiskStatusService, transactionManager, null);
+    }
+
+    @Autowired
+    public PostTradeRiskMonitor(
+            RiskProperties limits,
+            RiskEventRepository riskEventRepository,
+            SymbolRiskStatusService symbolRiskStatusService,
+            PlatformTransactionManager transactionManager,
+            DailyLossWindow lossWindow) {
+        this.lossWindow = lossWindow;
         this.limits = limits;
         this.riskEventRepository = riskEventRepository;
         this.symbolRiskStatusService = symbolRiskStatusService;
@@ -109,7 +123,11 @@ public class PostTradeRiskMonitor {
         }
     }
 
-    private void evaluateLoss(String symbol, long realizedPnlTicks) {
+    private void evaluateLoss(String symbol, long totalRealizedPnlTicks) {
+        // Phase 12: by default only today's realized PnL (UTC) counts against the limit.
+        boolean daily = lossWindow != null && lossWindow.isDaily();
+        long realizedPnlTicks = lossWindow == null ? totalRealizedPnlTicks : lossWindow.windowPnl(symbol, totalRealizedPnlTicks);
+        String scope = daily ? "today's realized pnl " : "realized pnl ";
         long limitUsd = limits.maxRealizedLossUsd();
         long limitTicks = Money.toTicks((double) limitUsd);
         // Loss breach: realized PnL more negative than -threshold (ticks).
@@ -121,11 +139,11 @@ public class PostTradeRiskMonitor {
         long lossMagnitude = breached ? -realizedPnlTicks : 0L;
         if (breached && (!was || materiallyWorse(key, lossMagnitude, limitTicks))) {
             String detail =
-                    "realized pnl "
+                    scope
                             + Money.toHuman(realizedPnlTicks)
                             + " exceeds max loss "
                             + limitUsd
-                            + " USD";
+                            + (daily ? " USD per day" : " USD");
             persist(symbol, TYPE_LOSS_BREACH, realizedPnlTicks, limitTicks, detail);
         }
         // Phase 5F: whenever loss is currently breached, ensure kill-switch is tripped
@@ -133,11 +151,11 @@ public class PostTradeRiskMonitor {
         if (breached) {
             symbolRiskStatusService.tripKill(
                     symbol,
-                    "loss limit breached (realized pnl "
+                    "loss limit breached (" + scope
                             + Money.toHuman(realizedPnlTicks)
                             + ", max loss "
                             + limitUsd
-                            + " USD)");
+                            + (daily ? " USD per day)" : " USD)"));
         }
         inBreachByKey.put(key, breached);
         if (breached) {
