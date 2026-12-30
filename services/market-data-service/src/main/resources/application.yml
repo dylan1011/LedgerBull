@@ -4,7 +4,7 @@ spring:
   application:
     name: market-data-service
   datasource:
-    url: jdbc:postgresql://localhost:5432/ledgerbull
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:ledgerbull}   # trufflehog:ignore (no credentials, host and port only)
     username: ledgerbull
     password: ${DB_PASSWORD:ledgerbull_local_dev}   # env override in deployment
     hikari:

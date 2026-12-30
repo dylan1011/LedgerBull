@@ -149,7 +149,7 @@ LedgerBull/
 | 9 | Done | Reliability: breakers, deadlines, fail-closed, UNKNOWN-order settling, supervised engine, graceful shutdown, health probes, failure drills |
 | 10 | Done | Observability: Prometheus metrics, Grafana dashboard, OpenTelemetry traces in Tempo, JSON logs in Loki, alerts in Alertmanager |
 | 11 | Done | Chaos and load: Toxiproxy network faults, k6 SLOs, seeded random chaos runs, safety checks on money and trade records, database timeouts and 503s |
-| 12 | Planned | Deployment and backups |
+| 12 | Done | Deployment: a container image for every service, one-command container stack, CI image build + Trivy scan + GHCR publish; backups with a tested restore; daily loss limit; hosted website demo on Vercel |
 
 ---
 
@@ -481,6 +481,34 @@ Problems that already existed before a run (from older tests) are listed separat
 
 **Limits:** faults are on TCP links, not inside processes (no CPU or memory pressure, no clock skew); one fault at a time; the market-data feed and Eureka are not proxied; the load test uses one user.
 
+## 10g. Deployment, backups and the daily loss limit (Phase 12)
+
+**Container stack** (`deploy/docker-compose.yml`, run with `tools/deploy.sh up|verify|status|logs|down|wipe --yes`)
+
+| Piece | Detail |
+|-------|--------|
+| Images | One Dockerfile per service. Java: Maven build stage, `eclipse-temurin:21-jre` runtime, non-root user, heap follows the container limit (`MaxRAMPercentage=70`). Build context is `services/` so execution can reach the engine proto. Engine: Debian build with distro gRPC (CMake falls back to pkg-config when gRPC has no CMake config), runtime copies only the needed shared libraries. |
+| Network | One private network. Only the gateway is published: `127.0.0.1:8080` (HTTPS) and `127.0.0.1:9080` (metrics). |
+| Secrets | `env_file: ../certs/dev-secrets.env`; the database password is `DEPLOY_DB_PASSWORD` (generated). Nothing secret in the compose file (static check S34). |
+| Certs | `certs/` mounted read-only. The engine, execution and the gateway read private keys (mode 600), so they run as the owner of `certs/` (`LB_UID`/`LB_GID`, set by `deploy.sh`). The engine cert now also has `DNS:engine`; `gen-dev-certs.sh` re-issues an older cert by itself. |
+| Data | Named volumes for the three databases, the engine event log and the signal history. `down` keeps them, `wipe --yes` removes them. |
+| Not included | Observability and chaos stacks (dev only). Tracing is off (`TRACING_SAMPLE_PROBABILITY=0.0`). The dev stack and this stack share ports: run one at a time. |
+
+`tools/deploy.sh verify` checks D1-D9: all containers healthy, only the gateway published, no container runs as root, sign-in over HTTPS, 401 without a token, live price through the gateway, an order through gateway, execution and the engine (mTLS) rests and is cancelled, positions answer.
+
+**Image pipeline** (`.github/workflows/images.yml`): builds all 8 images on PRs and `main`, Trivy image scan with the same gate as `security-scan.yml` (HIGH/CRITICAL, `ignore-unfixed`, `.trivyignore`). Only on `main` it pushes `ghcr.io/<owner>/ledgerbull-<service>:<sha>` and `:latest`, logging in with the job's own `GITHUB_TOKEN` (`packages: write`). No stored secret.
+
+**Backups** (`tools/backup.sh`, `tools/restore.sh`)
+- Backup: `pg_dump -Fc` of `ledgerbull_execution`, `ledgerbull_auth`, `ledgerbull_position`, plus `data/engine-events.log`, a `MANIFEST` and `SHA256SUMS`, in `backups/<UTC time>/` (mode 700, gitignored). The gateway is stopped for the few seconds it takes, so no order lands between the database dump and the engine-log copy. Keeps the newest `LB_BACKUP_KEEP` (default 7).
+- Restore: checks every checksum first (nothing changes on a mismatch), stops the apps, `pg_restore --clean --single-transaction` into each database, puts the event log back, `stack.sh up`. The engine replays the log, so the book matches the restored orders.
+- Drill: `tools/verify-all.sh --skip-build --backup` (B1-B8): order A before the backup, order B after; a backup with one changed byte is refused; after the restore A is back, B is 404, A is on the engine book, and `tools/chaos.sh check` passes.
+
+**Daily loss limit** (position-service): `ledgerbull.risk.loss-window: ${RISK_LOSS_WINDOW:daily}`. In `daily` mode the kill switch looks at realized PnL since the start of the UTC day. Table `daily_realized_pnl` (Flyway V9) keeps each symbol's start and last value per day; a new day starts from the previous day's last value, so the first fill of a day counts in full. The first evaluation after the upgrade starts from the current value (old losses are not counted). `total` keeps the old behaviour. Clearing a tripped switch is still a manual admin call.
+
+**Hosted demo** (Vercel): the `frontend/` site (overview, docs, help, and the `/trade` app with its in-browser engine and simulated prices) is deployed from GitHub with Root Directory `frontend`. It needs no environment variables and talks to no backend. `next.config.ts` adds basic security headers.
+
+---
+
 ## 11. Frontend
 
 Path: `frontend/` — Next.js + TypeScript + Tailwind scaffold.  
@@ -649,8 +677,7 @@ Found by code review, unit tests, and live probes; verified again by `scripts/ve
 | # | Issue | Where | Severity | Target |
 |---|-------|-------|----------|--------|
 | 14 | Risk limits duplicated in two `application.yml` files; config-server is empty and unused. | execution + position config | Low | Phase 8/12 |
-| 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Phase 12 |
-| 16 | `docker-compose.yml` containerises only market-data-service (the gateway has had an admin actuator port since Phase 10). | `infra/` | Low | Phase 12 |
+| 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Future (before Kubernetes; an 8 GB Codespace cannot run replicas anyway) |
 | 17 | `scripts/` and `data/` are gitignored, so the QA scripts are not version-controlled. | `.gitignore` | Low | now (decision needed) |
 
 ---

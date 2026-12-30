@@ -1,0 +1,11 @@
+# Build context for the Java Dockerfiles is services/: keep build output and local state out.
+**/target
+**/build
+**/venv
+**/.venv
+**/__pycache__
+**/node_modules
+**/data
+**/*.log
+**/.idea
+**/.vscode

@@ -32,8 +32,10 @@
 		<httpclient5.version>5.6.6</httpclient5.version>
 		<!-- Security overrides (OWASP CVSS>=7): bump past Boot 4.0.9 managed versions.
 		     NOTE: no jackson-bom/tomcat override here — Boot 4.0.9 already manages
-		     jackson-bom 3.1.7 and tomcat 11.0.27, both newer than our prior manual pins. -->
+		     jackson-bom 3.1.7, newer than our prior manual pin. tomcat is pinned below. -->
 		<httpcore5.version>5.4.3</httpcore5.version>
+		<!-- CVE-2026-118028 (CRITICAL): Boot 4.0.9 manages tomcat 11.0.27; fixed in 11.0.29 -->
+		<tomcat.version>11.0.29</tomcat.version>
 		<log4j2.version>2.26.1</log4j2.version>
 		<spring-cloud.version>2025.1.4</spring-cloud.version>
 	</properties>
@@ -68,7 +70,7 @@
 			<dependency>
 				<groupId>com.google.guava</groupId>
 				<artifactId>guava</artifactId>
-				<version>33.4.8-jre</version>
+				<version>33.7.2-jre</version>
 			</dependency>
 		</dependencies>
 	</dependencyManagement>
