@@ -1,5 +1,6 @@
 package com.ledgerbull.apigateway.security;
 
+import io.micrometer.core.instrument.Metrics;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -92,6 +93,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
             }
         } catch (DataAccessException ex) {
             log.warn("rate limit skipped, Redis unavailable: {}", ex.getClass().getSimpleName());
+            Metrics.counter("ledgerbull.gateway.rate.limit.skipped", "bucket", bucket).increment();
             chain.doFilter(request, response);
             return;
         }
@@ -101,6 +103,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
         response.setHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limit - used)));
         if (used > limit) {
             long retryAfter = WINDOW_SECONDS - (nowSeconds % WINDOW_SECONDS);
+            // Phase 10: ledgerbull_gateway_rate_limited_total{bucket} in Prometheus.
+            Metrics.counter("ledgerbull.gateway.rate.limited", "bucket", bucket).increment();
             response.setStatus(429);
             response.setHeader("Retry-After", String.valueOf(retryAfter));
             response.setContentType("application/json");

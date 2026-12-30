@@ -6,7 +6,8 @@
 #   certs/engine.crt, engine.key         matching engine gRPC server cert (mTLS)
 #   certs/execution-client.crt/.key      execution-service client cert for the engine (mTLS)
 #   certs/gateway.crt, gateway.key, gateway.p12   API gateway HTTPS
-#   certs/dev-secrets.env                JWT secret, internal service token, admin password, keystore password
+#   certs/dev-secrets.env                JWT secret, internal service token, admin password, keystore password,
+#                                        Grafana admin password (Phase 10)
 #
 # These are dev-only, self-signed. A real deployment uses a real CA and a secret manager.
 set -euo pipefail
@@ -31,6 +32,8 @@ SECRETS
   echo "created certs/dev-secrets.env"
 fi
 # shellcheck disable=SC1091
+# Phase 10: Grafana admin password, added to an existing file too (older setups lack it).
+grep -q '^GRAFANA_ADMIN_PASSWORD=' dev-secrets.env || echo "GRAFANA_ADMIN_PASSWORD=$(rand 12)" >> dev-secrets.env
 source ./dev-secrets.env
 
 if [[ ! -f ca.crt ]]; then

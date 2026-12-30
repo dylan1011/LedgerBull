@@ -4,6 +4,7 @@ import com.ledgerbull.position.entity.RiskEventEntity;
 import com.ledgerbull.position.entity.SymbolRiskStatusEntity;
 import com.ledgerbull.position.repository.RiskEventRepository;
 import com.ledgerbull.position.repository.SymbolRiskStatusRepository;
+import io.micrometer.core.instrument.Metrics;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import org.slf4j.Logger;
@@ -66,6 +67,8 @@ public class SymbolRiskStatusService {
         row.setUpdatedAt(now);
         statusRepository.save(row);
         log.warn("Kill switch TRIPPED for {}: {}", sym, row.getReason());
+        // Phase 10: ledgerbull_kill_switch_trips_total{symbol} (alert: KillSwitchTripped).
+        Metrics.counter("ledgerbull.kill.switch.trips", "symbol", sym).increment();
     }
 
     /**
@@ -103,6 +106,7 @@ public class SymbolRiskStatusService {
         riskEventRepository.save(audit);
 
         log.info("Kill switch RESET for {} (was {})", sym, previous);
+        Metrics.counter("ledgerbull.kill.switch.resets", "symbol", sym).increment();
         return row;
     }
 }

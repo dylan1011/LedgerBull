@@ -1,6 +1,7 @@
 package com.ledgerbull.apigateway.resilience;
 
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,5 +36,11 @@ public class GatewayResilienceConfig {
                 new FilterRegistrationBean<>(new BackendGuardFilter(backendBreakers.byBackend(), openSeconds));
         reg.setOrder(SecurityProperties.DEFAULT_FILTER_ORDER + 30);
         return reg;
+    }
+
+    /** Phase 10: one breaker state gauge per backend in /actuator/prometheus. */
+    @Bean
+    BreakerMetrics backendBreakerMetrics(BackendBreakers backendBreakers) {
+        return new BreakerMetrics(new ArrayList<>(backendBreakers.byBackend().values()));
     }
 }

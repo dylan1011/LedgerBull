@@ -22,7 +22,7 @@
 | 7 | Full pipeline (data → decision → execution → risk) | ✅ Done |
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ✅ Done |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ✅ Done |
-| 10 | Observability (metrics, tracing, logs, alerts) | ⬜ Planned |
+| 10 | Observability (metrics, tracing, logs, alerts) | ✅ Done |
 | 11 | Chaos / resilience testing | ⬜ Planned |
 | 12 | Deployment and backups | ⬜ Planned |
 
@@ -72,7 +72,7 @@ Every push runs two workflows:
   - **TruffleHog** — scans for leaked secrets (API keys, passwords).
   - *(OWASP Dependency-Check was removed because its NVD feed was too slow/unreliable in CI; Trivy covers dependency CVEs.)*
 
-**Planned for later phases** (listed to show the plan, not yet built): Prometheus, Grafana, Zipkin, Loki (Phase 10); Kubernetes + Helm (scaling). The Next.js + TypeScript + Tailwind website has an overview page, API docs and a help center.
+**Planned for later phases** (listed to show the plan, not yet built): Kubernetes + Helm (scaling). The Next.js + TypeScript + Tailwind website has an overview page, API docs and a help center.
 
 ---
 
@@ -160,6 +160,15 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - **Health probes:** `/actuator/health` shows each breaker's state; `/actuator/health/liveness` and `/readiness` are on.
 - **Failure drills:** `tools/verify-all.sh --resilience` breaks one part at a time (crash, stop, Redis down) and checks both the degraded behaviour and the recovery.
 
+**Phase 10 — Observability.** Started with the rest of the stack by `tools/stack.sh up` (all free, local Docker):
+- **Metrics (Prometheus, every 5 s):** each service exposes `/actuator/prometheus` (the Python service `/metrics`). Besides HTTP, JVM and database metrics there are trading ones: orders by result and reject reason, matching-engine call latency per gRPC method, circuit breaker state, kill-switch trips and halted symbols, gateway 429s, market price age, signals and strategy decisions.
+- **Dashboard (Grafana, http://localhost:3001):** the *LedgerBull overview* dashboard shows orders, reject reasons, latency percentiles, breakers, service health, errors, signals and recent warnings in one screen. Password: `GRAFANA_ADMIN_PASSWORD` in `certs/dev-secrets.env`.
+- **Traces (OpenTelemetry → Tempo):** one order through the gateway is one trace: gateway → execution → position (risk check) → matching engine call, plus the strategy runner's calls. A latency point on the dashboard opens its trace.
+- **Logs (Loki via Grafana Alloy):** apps write JSON log lines with `traceId` to `logs/json/`; the engine's and market-data's logs are collected too. A log line opens its trace, and a trace opens its log lines.
+- **Alerts (Prometheus rules → Alertmanager :9093):** service down, breaker stuck open, 5xx errors, kill switch tripped, high reject rate, stale market price, slow engine.
+- **Safe by default:** the gateway's metrics are on a separate admin port (9080), never on the public HTTPS port; Grafana has no default password.
+- **Check it:** `tools/verify-all.sh --skip-build --observability` (about 2 minutes; it briefly stops position-service to prove the alert fires).
+
 ---
 
 ## Architecture (matching engine)
@@ -197,6 +206,7 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   ├── LedgerBull-Development-Story-and-Issues.docx  # build story, bugs & fixes, FAQ
 │   └── adr/                       # Architecture Decision Records
 ├── infra/                         # docker-compose, k8s manifests (later)
+├── observability/                 # Prometheus, alert rules, Grafana dashboard, Loki, Tempo, Alloy [built]
 ├── services/
 │   ├── eureka-server/             # service discovery          [built]
 │   ├── config-server/             # central config             [built]

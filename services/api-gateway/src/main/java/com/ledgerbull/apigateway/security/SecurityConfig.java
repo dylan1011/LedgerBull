@@ -35,6 +35,10 @@ public class SecurityConfig {
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, "/api/auth/login", "/api/auth/register").permitAll()
+                        // Phase 10: actuator lives only on the management port (9080, not public);
+                        // Prometheus scrapes it without a JWT.
+                        .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**", "/actuator/info",
+                                "/actuator/prometheus").permitAll()
                         // Admin-only actions: clear a kill switch, force a strategy run, rebuild positions.
                         .requestMatchers(HttpMethod.POST, "/api/positions/*/risk/reset").hasRole("ADMIN")
                         .requestMatchers(HttpMethod.POST, "/api/positions/ingest-fills", "/api/positions/recompute")

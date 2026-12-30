@@ -7,11 +7,13 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 
+from . import telemetry
 from .cache import SignalCache, redis_client
 from .clients.market_data import MarketDataClient
 from .clients.trading import OrderSender, PositionReader
@@ -92,6 +94,20 @@ def create_app(
     if not expected_token:
         log.warning("INTERNAL_SERVICE_TOKEN is empty: /api/** is open to any caller (dev only)")
 
+    # Phase 10: breaker states read at scrape time.
+    def _breaker_states() -> list[tuple[str, str]]:
+        out = []
+        for name, client in (
+            ("market-data", svc.market_data),
+            ("position-service", strat.positions if strat else None),
+            ("execution-service", strat.orders if strat else None),
+        ):
+            if client is not None and hasattr(client, "breaker"):
+                out.append((name, str(client.breaker.snapshot()["state"])))
+        return out
+
+    telemetry.BREAKERS.source = _breaker_states
+
     @app.middleware("http")
     async def internal_token_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         # Phase 8: only the gateway (which adds the token) may call /api/**. /health stays open.
@@ -100,6 +116,30 @@ def create_app(
             if not hmac.compare_digest(given, expected_token):
                 return JSONResponse(status_code=401, content={"error": "missing or invalid internal token"})
         return await call_next(request)
+
+    @app.middleware("http")
+    async def observe(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        # Phase 10: one SERVER span (continuing the caller's traceparent) and request metrics.
+        started = time.perf_counter()
+        span = telemetry.start_server_span(request.method, request.url.path, dict(request.headers))
+        status = 500
+        try:
+            with telemetry.trace.use_span(span, end_on_exit=False):
+                response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = getattr(request.scope.get("route"), "path", None) or "unmatched"
+            span.update_name(f"{request.method} {route}")
+            span.set_attribute("http.route", route)
+            telemetry.end_server_span(span, status)
+            if route != "/metrics":
+                telemetry.observe_request(route, request.method, status, time.perf_counter() - started)
+
+    @app.get("/metrics")
+    def metrics() -> Response:
+        body, content_type = telemetry.metrics_response()
+        return Response(content=body, media_type=content_type)
 
     @app.get("/health")
     def health() -> dict[str, object]:
@@ -181,7 +221,9 @@ def create_app(
             signals = {s: override_signal(s, signal_override, now) for s in strat.settings.strategy_symbols}
         else:
             signals = {s: svc.score(s) for s in strat.settings.strategy_symbols}
-        return strat.run_cycle(signals, dry_run=effective_dry_run)
+        decisions = strat.run_cycle(signals, dry_run=effective_dry_run)
+        telemetry.record_decisions(decisions)
+        return decisions
 
     return app
 
@@ -192,11 +234,21 @@ async def _scheduler(svc: SignalService, runner: StrategyRunner | None) -> None:
             results = await asyncio.to_thread(svc.score_all)
             if runner is not None and runner.enabled and runner.settings.strategy_auto_run:
                 by_symbol = {r["symbol"]: r for r in results}
-                await asyncio.to_thread(runner.run_cycle, by_symbol, False)
+                decisions = await asyncio.to_thread(_traced_cycle, runner, by_symbol)
+                telemetry.record_decisions(decisions)
         except Exception:  # keep the loop alive; each failure is logged
             log.exception("scoring or strategy run failed")
         await asyncio.sleep(svc.settings.score_interval_seconds)
 
 
+def _traced_cycle(runner: StrategyRunner, signals: dict[str, dict[str, object] | None]) -> list[dict[str, object]]:
+    # A timer run has no caller, so it starts its own trace; order calls inside it are child spans.
+    with telemetry.tracer.start_as_current_span("strategy.run_cycle"):
+        return runner.run_cycle(signals, False)
+
+
 def app_factory() -> FastAPI:
+    # Phase 10: traces to Tempo and JSON logs for Loki, only in the real process (not in tests).
+    telemetry.setup_tracing()
+    telemetry.setup_json_logs()
     return create_app()

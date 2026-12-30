@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -53,14 +54,17 @@ public class PositionClient {
             RiskProperties riskProperties,
             @Value("${ledgerbull.security.internal-token:}")
                     String internalToken,
-            @Qualifier("positionServiceBreaker") CircuitBreaker breaker) {
+            @Qualifier("positionServiceBreaker") CircuitBreaker breaker,
+            ObjectProvider<RestClient.Builder> builders) {
         this.breaker = breaker;
         Duration connectTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceConnectTimeoutMs()));
         Duration readTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceReadTimeoutMs()));
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(connectTimeout);
         requestFactory.setReadTimeout(readTimeout);
-        this.restClient = RestClient.builder()
+        // Phase 10: Spring Boot's builder adds metrics (http.client.requests) and sends the trace
+        // header (traceparent), so this call shows up as a child span in the order's trace.
+        this.restClient = builders.getIfAvailable(RestClient::builder)
                 .baseUrl(riskProperties.positionServiceBaseUrl())
                 .requestFactory(requestFactory)
                 .defaultHeader(InternalTokenFilter.HEADER,

@@ -16,10 +16,24 @@ spring:
     enabled: true
     baseline-on-migrate: true
 management:
+  # Phase 10: traces to Tempo (OTLP/HTTP), latency histograms, an application tag on every metric.
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_PROBABILITY:1.0}
+  otlp:
+    tracing:
+      endpoint: ${OTLP_TRACES_URL:http://localhost:4318/v1/traces}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        http.client.requests: true
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
 ledgerbull:
   auth:
     jwt-secret: ${JWT_SECRET:}
@@ -30,3 +44,12 @@ ledgerbull:
     allow-registration: ${AUTH_ALLOW_REGISTRATION:true}
   security:
     internal-token: ${INTERNAL_SERVICE_TOKEN:}
+# Phase 10: JSON log lines (Elastic Common Schema, with traceId and spanId) written to the file
+# named by LOG_JSON_FILE (tools/stack.sh sets logs/json/<service>.json); Grafana Alloy ships them
+# to Loki. Console output stays plain text. Empty LOG_JSON_FILE means no file.
+logging:
+  structured:
+    format:
+      file: ecs
+  file:
+    name: ${LOG_JSON_FILE:}

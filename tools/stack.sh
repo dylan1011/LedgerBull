@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull: start / stop / check the whole stack (Phases 0-9) on Linux or a GitHub Codespace.
+# LedgerBull: start / stop / check the whole stack (Phases 0-10) on Linux or a GitHub Codespace.
 # The original scripts/stack-up.sh is gitignored and lives only on the author's Mac; this is the
 # committed equivalent for fresh machines.
 #
@@ -10,6 +10,11 @@
 #   tools/stack.sh restart-signal   restart only the Python service (picks up STRATEGY_* env)
 #   tools/stack.sh stop NAME | start NAME   failure drills (engine eureka execution position auth gateway signal)
 #   tools/stack.sh crash-engine             kill -9 the engine; the supervisor restarts it
+#   tools/stack.sh obs up|down|status       only the Phase 10 observability stack
+#
+# Phase 10: Grafana http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD in certs/dev-secrets.env),
+# Prometheus :9090, Alertmanager :9093, Loki :3100, Tempo :3200. Apps write JSON logs to
+# logs/json/<name>.json and send traces to Tempo on :4318. LB_OBSERVABILITY=0 skips the stack.
 #
 # The strategy runner is OFF by default. To let it trade (paper orders through execution):
 #   STRATEGY_ENABLED=true tools/stack.sh restart-signal
@@ -21,12 +26,14 @@
 # Sign in:  curl --cacert certs/ca.crt https://localhost:8080/api/auth/login \
 #             -H 'Content-Type: application/json' -d '{"username":"admin","password":"<see certs/dev-secrets.env>"}'
 #
+# Phase 10: each Java app also writes JSON log lines (with trace ids) to logs/json/<name>.json.
+#
 # Startup order matters (docs/PROJECT.md §13): databases -> engine -> execution -> position.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOGS="$ROOT/logs"
-mkdir -p "$LOGS" "$ROOT/data"
+mkdir -p "$LOGS" "$LOGS/json" "$ROOT/data"
 cd "$ROOT"
 
 say()  { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -95,15 +102,49 @@ wait_https() { # name url seconds
 
 build_signal() {
   local d=services/strategy-signal-service
-  if [[ ! -x "$d/venv/bin/uvicorn" ]]; then
+  # Reinstall when the venv is missing or a requirements file changed (Phase 10 added packages).
+  if [[ ! -x "$d/venv/bin/uvicorn" || "$d/requirements.txt" -nt "$d/venv/.installed" || "$d/requirements-dev.txt" -nt "$d/venv/.installed" ]]; then
     say "Installing strategy-signal-service Python deps"
-    python3 -m venv "$d/venv"
+    [[ -d "$d/venv" ]] || python3 -m venv "$d/venv"
     "$d/venv/bin/pip" install -q -r "$d/requirements.txt" -r "$d/requirements-dev.txt"
+    touch "$d/venv/.installed"
   fi
+}
+
+# Phase 10: Prometheus, Alertmanager, Grafana, Loki, Tempo, Alloy (observability/docker-compose.yml).
+obs_up() {
+  [[ "${LB_OBSERVABILITY:-1}" == 0 ]] && { say "Observability skipped (LB_OBSERVABILITY=0)"; return 0; }
+  # Prometheus, Alertmanager and Grafana run as non-root users inside their containers, so the
+  # mounted config must be readable (and its folders enterable) by others, but never writable.
+  # These files hold no secrets: the Grafana password comes from the environment.
+  chmod -R u=rwX,go=rX observability
+  (cd observability && docker compose up -d)
+  wait_port prometheus 9090 90; wait_port tempo 4318 90; wait_port loki 3100 90; wait_port grafana 3001 120
+  # A listening port is not enough: a container in a restart loop still answers for a moment.
+  local svc url ready
+  for pair in prometheus=http://localhost:9090/-/ready alertmanager=http://localhost:9093/-/ready grafana=http://localhost:3001/api/health; do
+    svc=${pair%%=*}; url=${pair#*=}; ready=0
+    for _ in $(seq 30); do command curl -sf "$url" >/dev/null 2>&1 && { ready=1; break; }; sleep 2; done
+    if [[ $ready == 1 ]]; then ok "$svc ready"; else bad "$svc not ready, last log lines:"; docker logs "ledgerbull-$svc" --tail 5 2>&1 | sed 's/^/      /'; fi
+  done
+  ok "Grafana: http://localhost:3001  (user admin, password GRAFANA_ADMIN_PASSWORD in certs/dev-secrets.env)"
+}
+
+obs_down() {
+  (cd observability && docker compose stop) && ok "observability stopped (volumes kept)"
+}
+
+obs_status() {
+  for pair in prometheus:9090 alertmanager:9093 grafana:3001 loki:3100 tempo:3200 tempo-otlp:4318 alloy:12345; do
+    local n=${pair%%:*} p=${pair##*:}
+    if (echo >"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then ok "$n :$p"; else bad "$n :$p"; fi
+  done
 }
 
 up() {
   load_secrets
+  say "0/8 Observability: Prometheus, Grafana, Loki, Tempo, Alertmanager (Phase 10)"
+  obs_up
   say "1/8 Databases + Redis + market-data (Docker)"
   (cd infra && docker compose up -d --build)
   wait_port timescaledb 5432 120; wait_port execution-postgres 5433 120; wait_port position-postgres 5434 120
@@ -153,7 +194,8 @@ up() {
 }
 
 start_signal() {
-  start_bg signal env -C services/strategy-signal-service venv/bin/uvicorn app.main:app_factory \
+  start_bg signal env -C services/strategy-signal-service LOG_JSON_FILE="$LOGS/json/signal.json" \
+    venv/bin/uvicorn app.main:app_factory \
     --factory --host 0.0.0.0 --port 8084
   wait_port signal 8084 60
   say "Strategy runner: STRATEGY_ENABLED=${STRATEGY_ENABLED:-false} STRATEGY_ALLOW_SHORT=${STRATEGY_ALLOW_SHORT:-false}"
@@ -169,10 +211,11 @@ restart_signal() {
 
 status() {
   for pair in timescaledb:5432 execution-postgres:5433 position-postgres:5434 redis:6379 market-data:8081 \
-              engine:50051 eureka:8761 execution:8082 position:8083 auth:8085 gateway:8080 signal:8084; do
+              engine:50051 eureka:8761 execution:8082 position:8083 auth:8085 gateway:8080 gateway-admin:9080 signal:8084; do
     local n=${pair%%:*} p=${pair##*:}
     if (echo >"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then ok "$n :$p"; else bad "$n :$p"; fi
   done
+  obs_status
 }
 
 # Phase 9: start one process (used by `up` and by `start NAME` in failure drills).
@@ -188,10 +231,10 @@ start_one() {
         services/matching-engine/build/matching_engine_server
       wait_port engine 50051 30 ;;
     eureka) start_bg eureka java -jar "$(jar_of eureka-server)"; wait_port eureka 8761 120 ;;
-    execution) start_bg execution java -jar "$(jar_of execution-service)"; wait_port execution 8082 180 ;;
-    position) start_bg position java -jar "$(jar_of position-service)"; wait_port position 8083 180 ;;
-    auth) start_bg auth java -jar "$(jar_of auth-service)"; wait_port auth 8085 180 ;;
-    gateway) start_bg gateway java -jar "$(jar_of api-gateway)"; wait_https gateway https://localhost:8080/api/auth/login 180 ;;
+    execution) start_bg execution env LOG_JSON_FILE="$LOGS/json/execution.json" java -jar "$(jar_of execution-service)"; wait_port execution 8082 180 ;;
+    position) start_bg position env LOG_JSON_FILE="$LOGS/json/position.json" java -jar "$(jar_of position-service)"; wait_port position 8083 180 ;;
+    auth) start_bg auth env LOG_JSON_FILE="$LOGS/json/auth.json" java -jar "$(jar_of auth-service)"; wait_port auth 8085 180 ;;
+    gateway) start_bg gateway env LOG_JSON_FILE="$LOGS/json/gateway.json" java -jar "$(jar_of api-gateway)"; wait_https gateway https://localhost:8080/api/auth/login 180 ;;
     signal) start_signal ;;
     *) bad "unknown service $1"; return 2 ;;
   esac
@@ -215,6 +258,7 @@ down() {
     if [[ -f "$LOGS/$n.pid" ]]; then kill "$(cat "$LOGS/$n.pid")" 2>/dev/null || true; rm -f "$LOGS/$n.pid"; ok "stopped $n"; fi
   done
   (cd infra && docker compose stop) && ok "docker services stopped (volumes kept)"
+  obs_down
 }
 
 case "${1:-}" in
@@ -226,6 +270,7 @@ case "${1:-}" in
   # Phase 9 failure drills:
   stop) load_secrets; stop_one "${2:?name}" ;;
   start) load_secrets; start_one "${2:?name}" ;;
+  obs) load_secrets; case "${2:-}" in up) obs_up ;; down) obs_down ;; status) obs_status ;; *) echo "usage: tools/stack.sh obs up|down|status"; exit 2 ;; esac ;;
   crash-engine) pkill -9 -f '^services/matching-engine/build/matching_engine_server' && ok "engine killed (-9); supervisor restarts it" ;;
-  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal|stop NAME|start NAME|crash-engine"; exit 2 ;;
+  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal|stop NAME|start NAME|crash-engine|obs up|down|status"; exit 2 ;;
 esac

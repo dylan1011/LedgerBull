@@ -4,13 +4,16 @@ import com.ledgerbull.marketdata.domain.MarketTick;
 import com.ledgerbull.marketdata.repository.MarketTickRepository;
 import com.ledgerbull.marketdata.web.dto.LatestPriceResponse;
 import com.ledgerbull.marketdata.web.dto.TickResponse;
+import io.micrometer.core.instrument.Metrics;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -55,6 +58,8 @@ public class MarketTickService {
             },
             new ThreadPoolExecutor.DiscardOldestPolicy());
     private final AtomicLong cacheFailures = new AtomicLong();
+    // Phase 10: wall-clock time of the last tick per symbol, for the price-age gauge.
+    private final Map<String, Long> lastTickMillis = new ConcurrentHashMap<>();
 
     public MarketTickService(StringRedisTemplate redisTemplate, MarketTickRepository repository,
             TickBatchWriter batchWriter,
@@ -68,8 +73,19 @@ public class MarketTickService {
 
     /** Buffer the tick for batched persistence, then refresh the Redis latest-price cache off-thread. */
     public void ingest(MarketTick tick) {
+        lastTickMillis.put(tick.getSymbol(), System.currentTimeMillis());
+        Metrics.counter("ledgerbull.marketdata.ticks", "symbol", tick.getSymbol()).increment();
         batchWriter.submit(tick);
         cacheExecutor.execute(() -> updateLatestPrice(tick));
+    }
+
+    /**
+     * Seconds since the last tick for {@code symbol}, or -1 if none arrived since start. A dead
+     * feed makes this grow (alert: StaleMarketPrice).
+     */
+    public double lastTickAgeSeconds(String symbol) {
+        Long at = lastTickMillis.get(symbol);
+        return at == null ? -1 : (System.currentTimeMillis() - at) / 1000.0;
     }
 
     private void setLatestPriceInCache(String symbol, double price) {

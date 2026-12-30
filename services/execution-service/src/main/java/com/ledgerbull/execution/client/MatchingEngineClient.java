@@ -13,11 +13,14 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import ledgerbull.api.MatchingEngineGrpc;
 import ledgerbull.api.MatchingEngineOuterClass;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
@@ -33,6 +36,9 @@ public class MatchingEngineClient {
     private final MatchingEngineGrpc.MatchingEngineBlockingStub stub;
     private final CircuitBreaker breaker;
     private final long deadlineMs;
+    // Phase 10: each call is an Observation, so it is both a timer (ledgerbull.engine.call) and a
+    // span in the trace. Set by Spring; NOOP in unit tests that build the client by hand.
+    private ObservationRegistry observations = ObservationRegistry.NOOP;
 
     public MatchingEngineClient(
             MatchingEngineGrpc.MatchingEngineBlockingStub stub,
@@ -43,11 +49,24 @@ public class MatchingEngineClient {
         this.deadlineMs = props.engineDeadlineMsOrDefault();
     }
 
+    @Autowired(required = false)
+    public void setObservationRegistry(ObservationRegistry observations) {
+        this.observations = observations == null ? ObservationRegistry.NOOP : observations;
+    }
+
     private MatchingEngineGrpc.MatchingEngineBlockingStub withDeadline() {
         return stub.withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS);
     }
 
     /** Runs one RPC through the breaker and maps gRPC outages to our exceptions. */
+    private <T> T guarded(String method, Supplier<T> rpc) {
+        return Observation.createNotStarted("ledgerbull.engine.call", observations)
+                .contextualName("engine " + method)
+                .lowCardinalityKeyValue("method", method)
+                .lowCardinalityKeyValue("rpc.system", "grpc")
+                .observe(() -> guarded(rpc));
+    }
+
     private <T> T guarded(Supplier<T> rpc) {
         try {
             return breaker.executeSupplier(() -> {
@@ -80,7 +99,7 @@ public class MatchingEngineClient {
             String type,
             long priceTicks,
             long quantity) {
-        return guarded(() -> {
+        return guarded("SubmitOrder", () -> {
             MatchingEngineOuterClass.SubmitOrderRequest.Builder builder =
                     MatchingEngineOuterClass.SubmitOrderRequest.newBuilder()
                             .setOrderId(orderId)
@@ -99,7 +118,7 @@ public class MatchingEngineClient {
     }
 
     public CancelOrderResponse cancelOrder(String orderId) {
-        return guarded(() -> {
+        return guarded("CancelOrder", () -> {
             MatchingEngineOuterClass.CancelOrderResponse response = withDeadline().cancelOrder(
                     MatchingEngineOuterClass.CancelOrderRequest.newBuilder()
                             .setOrderId(orderId)
@@ -109,7 +128,7 @@ public class MatchingEngineClient {
     }
 
     public BookResponse queryBook(String symbol) {
-        return guarded(() -> {
+        return guarded("QueryBook", () -> {
             MatchingEngineOuterClass.BookQueryResponse response = withDeadline().queryBook(
                     MatchingEngineOuterClass.BookQueryRequest.newBuilder()
                             .setSymbol(symbol)

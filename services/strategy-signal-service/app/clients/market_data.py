@@ -16,6 +16,7 @@ from datetime import datetime
 import httpx
 
 from ..resilience import CircuitBreaker
+from ..telemetry import TracingTransport
 
 
 class MarketDataUnavailable(Exception):
@@ -50,7 +51,9 @@ class MarketDataClient:
         breaker: CircuitBreaker | None = None,
         rand: Callable[[], float] = random.random,
     ) -> None:
-        self._client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=transport)
+        self._client = httpx.Client(
+            base_url=base_url.rstrip("/"), timeout=timeout_seconds, transport=TracingTransport(transport)
+        )
         self._retries = max(0, retries)
         self._sleep = sleep
         self._rand = rand

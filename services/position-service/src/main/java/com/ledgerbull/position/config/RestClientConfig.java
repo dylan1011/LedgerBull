@@ -1,6 +1,7 @@
 package com.ledgerbull.position.config;
 
 import java.time.Duration;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -16,12 +17,14 @@ public class RestClientConfig {
     @Bean
     RestClient executionRestClient(
             ExecutionProperties executionProperties,
-            @Value("${ledgerbull.security.internal-token:}") String internalToken) {
+            @Value("${ledgerbull.security.internal-token:}") String internalToken,
+            ObjectProvider<RestClient.Builder> builders) {
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(CONNECT_TIMEOUT);
         requestFactory.setReadTimeout(READ_TIMEOUT);
 
-        return RestClient.builder()
+        // Phase 10: Boot's builder records http.client.requests and sends traceparent downstream.
+        return builders.getIfAvailable(RestClient::builder)
                 .baseUrl(executionProperties.baseUrl())
                 .requestFactory(requestFactory)
                 .defaultHeader(InternalTokenFilter.HEADER, internalToken == null ? "" : internalToken)
