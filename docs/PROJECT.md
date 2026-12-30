@@ -649,8 +649,8 @@ Found by code review, unit tests, and live probes; verified again by `scripts/ve
 | # | Issue | Where | Severity | Target |
 |---|-------|-------|----------|--------|
 | 14 | Risk limits duplicated in two `application.yml` files; config-server is empty and unused. | execution + position config | Low | Phase 8/12 |
-| 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Phase 9 |
-| 16 | `docker-compose.yml` containerises only market-data-service; api-gateway has no actuator. | `infra/`, `api-gateway/` | Low | Phase 12 |
+| 15 | Single-instance in-memory state (PositionClient cache, monitor dedup maps, ingest poller) blocks horizontal scaling. | documented inline | Medium | Phase 12 |
+| 16 | `docker-compose.yml` containerises only market-data-service (the gateway has had an admin actuator port since Phase 10). | `infra/` | Low | Phase 12 |
 | 17 | `scripts/` and `data/` are gitignored, so the QA scripts are not version-controlled. | `.gitignore` | Low | now (decision needed) |
 
 ---
