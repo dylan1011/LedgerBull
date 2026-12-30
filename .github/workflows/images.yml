@@ -1,0 +1,75 @@
+name: Container images
+
+# Phase 12: build every service image, scan it with Trivy (HIGH/CRITICAL fails the job, same gate
+# as security-scan.yml), and on main publish it to GitHub Container Registry:
+#   ghcr.io/<owner>/ledgerbull-<service>:<commit sha> and :latest
+# Pull requests only build and scan; nothing is pushed. The registry login uses the job's own
+# GITHUB_TOKEN (packages: write), so no extra secret is stored anywhere.
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'services/**', '.github/workflows/images.yml', '.trivyignore' ]
+  pull_request:
+    paths: [ 'services/**', '.github/workflows/images.yml', '.trivyignore' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: matching-engine,         context: services/matching-engine,         dockerfile: services/matching-engine/Dockerfile }
+          - { name: eureka-server,           context: services,                         dockerfile: services/eureka-server/Dockerfile }
+          - { name: market-data-service,     context: services/market-data-service,     dockerfile: services/market-data-service/Dockerfile }
+          - { name: execution-service,       context: services,                         dockerfile: services/execution-service/Dockerfile }
+          - { name: position-service,        context: services,                         dockerfile: services/position-service/Dockerfile }
+          - { name: auth-service,            context: services,                         dockerfile: services/auth-service/Dockerfile }
+          - { name: api-gateway,             context: services,                         dockerfile: services/api-gateway/Dockerfile }
+          - { name: strategy-signal-service, context: services/strategy-signal-service, dockerfile: services/strategy-signal-service/Dockerfile }
+    env:
+      LOCAL_TAG: ledgerbull/${{ matrix.name }}:ci
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: docker build --pull -t "$LOCAL_TAG" -f "${{ matrix.dockerfile }}" "${{ matrix.context }}"
+
+      - name: Trivy image scan (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.LOCAL_TAG }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: '1'
+
+      - name: Publish to GHCR (main only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/$OWNER/ledgerbull-${{ matrix.name }}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "$LOCAL_TAG" "$IMAGE:${{ github.sha }}"
+          docker tag "$LOCAL_TAG" "$IMAGE:latest"
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+          docker logout ghcr.io
+          echo "Published $IMAGE:${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"

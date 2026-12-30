@@ -81,3 +81,6 @@ AGENTS.md
 .cursor/
 .cursorrules
 *.diff
+
+# Phase 12: tools/backup.sh output (database dumps hold password hashes)
+backups/
