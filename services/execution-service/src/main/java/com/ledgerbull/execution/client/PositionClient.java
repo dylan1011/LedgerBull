@@ -45,6 +45,7 @@ public class PositionClient {
 
     private final RestClient restClient;
     private final CircuitBreaker breaker;
+    private final long readTimeoutMs;
     // Single-instance assumption: this cache is per-JVM and not shared/replicated. Running
     // execution-service as more than one instance would let replicas see divergent stale reads
     // within the 1s TTL window; a shared cache (e.g. Redis) would be needed before scaling out.
@@ -57,6 +58,7 @@ public class PositionClient {
             @Qualifier("positionServiceBreaker") CircuitBreaker breaker,
             ObjectProvider<RestClient.Builder> builders) {
         this.breaker = breaker;
+        this.readTimeoutMs = Math.max(1L, riskProperties.positionServiceReadTimeoutMs());
         Duration connectTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceConnectTimeoutMs()));
         Duration readTimeout = Duration.ofMillis(Math.max(1L, riskProperties.positionServiceReadTimeoutMs()));
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
@@ -110,7 +112,17 @@ public class PositionClient {
         return result;
     }
 
+    /**
+     * Phase 11 (found by the Toxiproxy drills): retry only failures that were quick (connection
+     * refused, an instant 5xx). An attempt that already used half the read timeout was a slow or
+     * hanging position-service; retrying it twice made a fail-closed answer take 3 x 2 s = 6 s.
+     */
+    static boolean worthRetrying(long elapsedMs, long readTimeoutMs) {
+        return elapsedMs < readTimeoutMs / 2;
+    }
+
     private NetPositionResult fetchWithRetries(String key, long now) {
+        long startedMs = System.currentTimeMillis();
         NetPositionResult last = fetchOnce(key);
         if (last instanceof NetPositionResult.Available available) {
             cache.put(
@@ -121,6 +133,12 @@ public class PositionClient {
         }
 
         for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            long elapsed = System.currentTimeMillis() - startedMs;
+            if (!worthRetrying(elapsed, readTimeoutMs)) {
+                log.warn("Position fetch failed for {} after {}ms ({}); not retrying a slow failure",
+                        key, elapsed, ((NetPositionResult.Unavailable) last).detail());
+                return last;
+            }
             log.warn(
                     "Position fetch failed for {} ({}); retry {}/{} after {}ms",
                     key,
@@ -151,6 +169,14 @@ public class PositionClient {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * Phase 11: one position read that skips the cache and the breaker, used only to warm up the
+     * connection (and position-service's own first request) after start-up. True when it answered.
+     */
+    public boolean warmUp(String symbol) {
+        return fetchOnce(symbol) instanceof NetPositionResult.Available;
     }
 
     private NetPositionResult fetchOnce(String symbol) {

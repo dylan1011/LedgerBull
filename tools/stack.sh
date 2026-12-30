@@ -11,6 +11,11 @@
 #   tools/stack.sh stop NAME | start NAME   failure drills (engine eureka execution position auth gateway signal)
 #   tools/stack.sh crash-engine             kill -9 the engine; the supervisor restarts it
 #   tools/stack.sh obs up|down|status       only the Phase 10 observability stack
+#   tools/stack.sh reset-data --yes         Phase 11: wipe the dev trading data (orders, trade records,
+#                                           positions, kill switches, users, the engine's event log);
+#                                           market prices are kept. Run tools/stack.sh up afterwards.
+#   tools/stack.sh chaos on|off|status      Phase 11: route execution, position and the gateway
+#                                           through Toxiproxy (then use tools/chaos.sh)
 #
 # Phase 10: Grafana http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD in certs/dev-secrets.env),
 # Prometheus :9090, Alertmanager :9093, Loki :3100, Tempo :3200. Apps write JSON logs to
@@ -141,6 +146,76 @@ obs_status() {
   done
 }
 
+# Phase 11: while logs/chaos.mode exists, execution, position and the gateway reach the engine,
+# their databases, Redis and each other through Toxiproxy (chaos/docker-compose.yml), so the
+# chaos tools can make those links slow or cut. The marker survives restarts (stop/start NAME).
+# The per-user order rate limit is raised in this mode only, so one load-test user can trade.
+CHAOS_MODE="$LOGS/chaos.mode"
+chaos_env() { # name -> extra env for that app when chaos mode is on
+  [[ -f "$CHAOS_MODE" ]] || return 0
+  case $1 in
+    execution) echo "MATCHING_ENGINE_PORT=25051 DB_PORT=25433 REDIS_PORT=26379 POSITION_SERVICE_BASE_URL=http://localhost:28083" ;;
+    position) echo "POSITION_DB_PORT=25434 REDIS_PORT=26379 EXECUTION_PORT=28082" ;;
+    gateway) echo "REDIS_PORT=26379 RATE_LIMIT_ORDERS_PER_MINUTE=6000 RATE_LIMIT_API_PER_MINUTE=20000" ;;
+  esac
+}
+
+chaos_restart_apps() {
+  local n failed=""
+  for n in execution position gateway; do stop_one "$n"; done
+  # Start all three even if one fails, so the stack is never left half down.
+  for n in execution position gateway; do start_one "$n" || failed="$failed $n"; done
+  if [[ -n "$failed" ]]; then
+    for n in $failed; do
+      bad "$n did not start; last errors in logs/$n.log:"
+      grep -E "ERROR|Exception|Caused by" "$LOGS/$n.log" | tail -5 | cut -c1-220 | sed 's/^/      /'
+    done
+    return 1
+  fi
+}
+
+chaos_on() {
+  chmod -R u=rwX,go=rX chaos  # Toxiproxy runs as a non-root user and must read its config
+  (cd chaos && docker compose up -d)
+  for _ in $(seq 30); do command curl -sf http://127.0.0.1:8474/version >/dev/null 2>&1 && break; sleep 1; done
+  command curl -sf http://127.0.0.1:8474/version >/dev/null 2>&1 || { bad "Toxiproxy did not start (docker logs ledgerbull-toxiproxy)"; return 1; }
+  command curl -sf -XPOST http://127.0.0.1:8474/reset >/dev/null && ok "Toxiproxy up, 6 links, no faults"
+  touch "$CHAOS_MODE"
+  say "Restarting execution, position and gateway through Toxiproxy"
+  if ! chaos_restart_apps; then
+    bad "chaos mode is ON but an app did not start; Toxiproxy log:"
+    docker logs ledgerbull-toxiproxy --tail 10 2>&1 | sed 's/^/      /'
+    say "To go back to direct links: tools/stack.sh chaos off"
+    return 1
+  fi
+  ok "chaos mode ON: use tools/chaos.sh (status, faults, fault NAME, clear, load, check, run)"
+}
+
+chaos_off() {
+  rm -f "$CHAOS_MODE"
+  say "Restarting execution, position and gateway with direct links"
+  chaos_restart_apps
+  (cd chaos && docker compose down) && ok "chaos mode OFF: Toxiproxy stopped"
+}
+
+# Phase 11: a day of test runs leaves losses in the one dev account until the loss-limit kill
+# switch halts trading (it counts all realized PnL, not per day). This starts the dev data fresh.
+reset_data() {
+  if [[ "${1:-}" != "--yes" ]]; then
+    echo "This deletes the DEV trading data: orders, trade records, positions, kill switches, users"
+    echo "(the admin user is created again at start-up) and the engine's event log. Market prices stay."
+    echo "Run: tools/stack.sh reset-data --yes"; return 2
+  fi
+  down
+  rm -f "$ROOT/data/engine-events.log" && ok "engine event log removed"
+  (cd infra && docker compose rm -sf postgres position-postgres >/dev/null)
+  local v
+  for v in $(docker volume ls -q | grep -E '(^|_)ledgerbull-(position-)?postgres-data$'); do
+    docker volume rm "$v" >/dev/null && ok "removed volume $v"
+  done
+  ok "dev trading data reset; now run: tools/stack.sh up"
+}
+
 up() {
   load_secrets
   say "0/8 Observability: Prometheus, Grafana, Loki, Tempo, Alertmanager (Phase 10)"
@@ -216,6 +291,9 @@ status() {
     if (echo >"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then ok "$n :$p"; else bad "$n :$p"; fi
   done
   obs_status
+  if [[ -f "$CHAOS_MODE" ]]; then
+    if (echo >/dev/tcp/127.0.0.1/8474) 2>/dev/null; then ok "chaos mode ON, toxiproxy :8474"; else bad "chaos mode ON but toxiproxy :8474 is down"; fi
+  fi
 }
 
 # Phase 9: start one process (used by `up` and by `start NAME` in failure drills).
@@ -231,10 +309,13 @@ start_one() {
         services/matching-engine/build/matching_engine_server
       wait_port engine 50051 30 ;;
     eureka) start_bg eureka java -jar "$(jar_of eureka-server)"; wait_port eureka 8761 120 ;;
-    execution) start_bg execution env LOG_JSON_FILE="$LOGS/json/execution.json" java -jar "$(jar_of execution-service)"; wait_port execution 8082 180 ;;
-    position) start_bg position env LOG_JSON_FILE="$LOGS/json/position.json" java -jar "$(jar_of position-service)"; wait_port position 8083 180 ;;
+    # shellcheck disable=SC2046 # chaos_env prints NAME=value words on purpose
+    execution) start_bg execution env LOG_JSON_FILE="$LOGS/json/execution.json" $(chaos_env execution) java -jar "$(jar_of execution-service)"; wait_port execution 8082 180 ;;
+    # shellcheck disable=SC2046
+    position) start_bg position env LOG_JSON_FILE="$LOGS/json/position.json" $(chaos_env position) java -jar "$(jar_of position-service)"; wait_port position 8083 180 ;;
     auth) start_bg auth env LOG_JSON_FILE="$LOGS/json/auth.json" java -jar "$(jar_of auth-service)"; wait_port auth 8085 180 ;;
-    gateway) start_bg gateway env LOG_JSON_FILE="$LOGS/json/gateway.json" java -jar "$(jar_of api-gateway)"; wait_https gateway https://localhost:8080/api/auth/login 180 ;;
+    # shellcheck disable=SC2046
+    gateway) start_bg gateway env LOG_JSON_FILE="$LOGS/json/gateway.json" $(chaos_env gateway) java -jar "$(jar_of api-gateway)"; wait_https gateway https://localhost:8080/api/auth/login 180 ;;
     signal) start_signal ;;
     *) bad "unknown service $1"; return 2 ;;
   esac
@@ -258,19 +339,26 @@ down() {
     if [[ -f "$LOGS/$n.pid" ]]; then kill "$(cat "$LOGS/$n.pid")" 2>/dev/null || true; rm -f "$LOGS/$n.pid"; ok "stopped $n"; fi
   done
   (cd infra && docker compose stop) && ok "docker services stopped (volumes kept)"
+  # Phase 11: a full stop also ends chaos mode, so the next `up` starts with direct links.
+  if [[ -f "$CHAOS_MODE" ]]; then rm -f "$CHAOS_MODE"; ok "chaos mode off"; fi
+  if docker ps --format '{{.Names}}' | grep -q '^ledgerbull-toxiproxy$'; then (cd chaos && docker compose down) && ok "toxiproxy stopped"; fi
   obs_down
 }
 
 case "${1:-}" in
   up) up ;;
   status) status ;;
-  down) down ;;
+  down) load_secrets; down ;;  # secrets needed: compose reads GRAFANA_ADMIN_PASSWORD even to stop
   logs) tail -n 80 -f "$LOGS/${2:?name}.log" ;;
   restart-signal) restart_signal ;;
   # Phase 9 failure drills:
   stop) load_secrets; stop_one "${2:?name}" ;;
   start) load_secrets; start_one "${2:?name}" ;;
   obs) load_secrets; case "${2:-}" in up) obs_up ;; down) obs_down ;; status) obs_status ;; *) echo "usage: tools/stack.sh obs up|down|status"; exit 2 ;; esac ;;
+  reset-data) load_secrets; reset_data "${2:-}" ;;
+  chaos) load_secrets; case "${2:-}" in on) chaos_on ;; off) chaos_off ;;
+           status) if [[ -f "$CHAOS_MODE" ]]; then ok "chaos mode ON"; else ok "chaos mode OFF"; fi ;;
+           *) echo "usage: tools/stack.sh chaos on|off|status"; exit 2 ;; esac ;;
   crash-engine) pkill -9 -f '^services/matching-engine/build/matching_engine_server' && ok "engine killed (-9); supervisor restarts it" ;;
-  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal|stop NAME|start NAME|crash-engine|obs up|down|status"; exit 2 ;;
+  *) echo "usage: tools/stack.sh up|status|down|logs NAME|restart-signal|stop NAME|start NAME|crash-engine|obs up|down|status|chaos on|off|status|reset-data --yes"; exit 2 ;;
 esac

@@ -23,7 +23,7 @@
 | 8 | Security hardening (TLS/mTLS, auth, rate limiting) | ✅ Done |
 | 9 | Reliability (circuit breakers, failover, graceful fallback) | ✅ Done |
 | 10 | Observability (metrics, tracing, logs, alerts) | ✅ Done |
-| 11 | Chaos / resilience testing | ⬜ Planned |
+| 11 | Chaos / resilience testing (network faults, load SLOs, random chaos runs, safety checks) | ✅ Done |
 | 12 | Deployment and backups | ⬜ Planned |
 
 ---
@@ -169,6 +169,16 @@ Later, in Phase 8 (security hardening), I plan to move to a smaller base image (
 - **Safe by default:** the gateway's metrics are on a separate admin port (9080), never on the public HTTPS port; Grafana has no default password.
 - **Check it:** `tools/verify-all.sh --skip-build --observability` (about 2 minutes; it briefly stops position-service to prove the alert fires).
 
+**Phase 11 — Chaos and load testing.** Phase 9 stops whole services; Phase 11 adds the half-broken failures (slow, lossy, cut links) and checks that money and trade records stay correct under load:
+- **Network faults (Toxiproxy):** `tools/stack.sh chaos on` routes execution, position and the gateway through Toxiproxy to the engine, both databases, Redis and each other. `tools/chaos.sh fault NAME` injects one of 18 faults (engine slower than its deadline, position check timing out, database cut or reset mid-query, Redis slower than its timeout, fragmented gRPC frames, ...); `tools/chaos.sh clear` removes them.
+- **Load with SLOs (k6, pinned Docker image):** `tools/chaos.sh load smoke|load` trades through the HTTPS gateway (matching pairs, resting orders and cancels, reads) and fails if p95 order latency is over 300 ms, any 5xx appears, or more than 1% of orders are rejected.
+- **Random chaos run:** `tools/chaos.sh run --minutes 5 --seed 42` injects random faults while k6 trades. During each fault a probe order must get the correct answer fast (fail fast or fail closed, never a 500, never a hang); after it, orders must be accepted again on their own. The seed makes a run repeatable.
+- **Safety checks:** `tools/chaos.sh check` proves nothing was lost or doubled: order totals match their trade records, quantities and status agree, no order stays UNKNOWN, every trade record reached positions exactly once, positions match their trade records, and resting orders in the database match the engine's book level by level.
+- **Report:** each run writes `logs/chaos/<run>/report.md` (faults, probe answers, recovery times, SLO results, alerts that fired, safety checks); the faults show as orange annotations on the Grafana dashboard.
+- **Found and fixed:** a cut or silent database gave 500s or held orders for 10-30 s (now: 3 s connection limit, 3-5 s query limit, clean 503 with `Retry-After`); a slow position-service made fail-closed take 6 s because of retries (now about 2 s); the gateway could not reach market-data at all (Eureka hostname); the gateway's HTTP client retried failed GETs after waiting out `Retry-After` and queued orders behind a 5-connection pool (now retries off and 100 connections per backend, found with Tempo traces).
+- **Test hygiene:** runs cancel every resting test order afterwards and refuse to start while a kill switch is on; `tools/stack.sh reset-data --yes` wipes the dev trading data (prices are kept).
+- **Check it:** `tools/verify-all.sh --skip-build --chaos` (10-12 minutes).
+
 ---
 
 ## Architecture (matching engine)
@@ -207,6 +217,7 @@ The in-memory order book is a fast view that can be rebuilt; the append-only eve
 │   └── adr/                       # Architecture Decision Records
 ├── infra/                         # docker-compose, k8s manifests (later)
 ├── observability/                 # Prometheus, alert rules, Grafana dashboard, Loki, Tempo, Alloy [built]
+├── chaos/                         # Toxiproxy links and k6 load script (Phase 11)        [built]
 ├── services/
 │   ├── eureka-server/             # service discovery          [built]
 │   ├── config-server/             # central config             [built]

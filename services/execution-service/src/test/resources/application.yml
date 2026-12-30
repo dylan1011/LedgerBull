@@ -9,3 +9,8 @@ spring:
       - org.springframework.boot.autoconfigure.data.jpa.JpaRepositoriesAutoConfiguration
       - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
       - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+
+# Phase 11: no engine runs in unit tests, so skip the start-up connection warm-up.
+ledgerbull:
+  engine:
+    warmup: false

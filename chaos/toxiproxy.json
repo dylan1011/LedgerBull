@@ -1,0 +1,8 @@
+[
+  { "name": "engine",        "listen": "127.0.0.1:25051", "upstream": "localhost:50051", "enabled": true },
+  { "name": "execution_db",  "listen": "127.0.0.1:25433", "upstream": "localhost:5433",  "enabled": true },
+  { "name": "position_db",   "listen": "127.0.0.1:25434", "upstream": "localhost:5434",  "enabled": true },
+  { "name": "redis",         "listen": "127.0.0.1:26379", "upstream": "localhost:6379",  "enabled": true },
+  { "name": "execution_api", "listen": "127.0.0.1:28082", "upstream": "localhost:8082",  "enabled": true },
+  { "name": "position_api",  "listen": "127.0.0.1:28083", "upstream": "localhost:8083",  "enabled": true }
+]

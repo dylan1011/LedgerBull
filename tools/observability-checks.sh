@@ -31,6 +31,18 @@ want={\"execution\",\"position\",\"auth\",\"gateway\",\"market-data\",\"signal\"
 up={x[\"labels\"][\"job\"] for x in t if x[\"health\"]==\"up\"}
 print(\"up:\", sorted(up & want), \"down:\", sorted(want - up))
 sys.exit(0 if want <= up else 1)'"
+# Counters appear on the first order after a restart (the Phase 9 drills restart execution just
+# before this), so send one far-away order and allow a few scrapes before checking.
+OID3=$(new_id); PX3=$(command curl -s localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*0.95,2))' 2>/dev/null || echo 1)
+curl -s -o /dev/null -XPOST localhost:8082/api/execution/orders -H 'Content-Type: application/json' -d "{\"order_id\":\"$OID3\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":$PX3,\"quantity\":1}"
+curl -s -o /dev/null -XPOST "localhost:8082/api/execution/orders/$OID3/cancel"
+# Same for the signal counter: it appears on the first signal asked for after a restart.
+curl -s -o /dev/null localhost:8084/api/signals/BTC-USD
+for _ in $(seq 12); do
+  promq "ledgerbull_orders_total" | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin)[\"data\"][\"result\"] else 1)" 2>/dev/null \
+    && promq "ledgerbull_signals_total" | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin)[\"data\"][\"result\"] else 1)" 2>/dev/null && break
+  curl -s -o /dev/null localhost:8084/api/signals/BTC-USD; sleep 5
+done
 check O3 "trading metrics present" bash -c '
   for q in "ledgerbull_orders_total" "ledgerbull_engine_call_seconds_count" "ledgerbull_breaker_state{application=\"execution-service\"}" \
            "ledgerbull_breaker_state{application=\"api-gateway\"}" "ledgerbull_marketdata_last_tick_age_seconds" "ledgerbull_risk_symbols_killed" \
@@ -53,9 +65,18 @@ check O5 "LedgerBull dashboard provisioned" bash -c 'graf -f "$GRAF/api/dashboar
 echo "   (observability) O6-O7: one order = one trace across services, log line has the trace id..."
 TID=$(python3 -c 'import secrets; print(secrets.token_hex(16))'); export TID
 PXO=$(command curl -s localhost:8081/api/market-data/latest/BTC-USD | j 'print(round(d["price"]*0.95,2))' 2>/dev/null || echo "")
+# The Phase 9 drills stop and restart services just before this, and the gateway's breakers and
+# Eureka list take a moment to catch up. Wait until an order through the gateway is accepted.
+for _ in $(seq 30); do
+  OIDW=$(new_id)
+  [ "$(gw -o /dev/null -w '%{http_code}' -XPOST "$GW/api/execution/orders" -H 'Content-Type: application/json' \
+      -d "{\"order_id\":\"$OIDW\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":${PXO:-1},\"quantity\":1}")" = 200 ] \
+    && { curl -s -o /dev/null -XPOST "localhost:8082/api/execution/orders/$OIDW/cancel"; break; }
+  sleep 2
+done
 sleep 2  # let execution's 1 s position cache expire, so the risk check really calls position-service
 OIDO=$(new_id)
-gw -o /dev/null -XPOST "$GW/api/execution/orders" -H 'Content-Type: application/json' \
+gw -o /dev/null -w "   (observability) O6 order answered HTTP %{http_code}\n" -XPOST "$GW/api/execution/orders" -H 'Content-Type: application/json' \
   -H "traceparent: 00-$TID-$(python3 -c 'import secrets; print(secrets.token_hex(8))')-01" \
   -d "{\"order_id\":\"$OIDO\",\"symbol\":\"BTC-USD\",\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":${PXO:-1},\"quantity\":1}"
 curl -s -o /dev/null -XPOST "localhost:8082/api/execution/orders/$OIDO/cancel"

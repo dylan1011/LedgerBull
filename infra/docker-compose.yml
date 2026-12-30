@@ -82,6 +82,10 @@ services:
       SPRING_DATA_REDIS_HOST: redis
       # Eureka/Config run on the host (via Maven), reachable from the container via host gateway.
       EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://host.docker.internal:8761/eureka
+      # Phase 11 (found by the load test): register as localhost:8081 (the published port), not the
+      # container's own hostname, which the gateway on the host cannot resolve (UnknownHostException).
+      EUREKA_INSTANCE_HOSTNAME: localhost
+      EUREKA_INSTANCE_PREFER_IP_ADDRESS: "false"
       # Phase 10: traces to Tempo (published on the host), JSON logs on stdout for Grafana Alloy.
       MANAGEMENT_OTLP_TRACING_ENDPOINT: http://host.docker.internal:4318/v1/traces
       LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs

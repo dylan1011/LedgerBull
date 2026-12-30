@@ -1,0 +1,21 @@
+# LedgerBull Phase 11: Toxiproxy sits between the apps and what they depend on, so the chaos
+# tools can make a link slow, lossy or cut while everything keeps running.
+#
+#   tools/stack.sh chaos on    start Toxiproxy and restart execution, position and the gateway
+#                              so they connect through it
+#   tools/stack.sh chaos off   connect them directly again and stop Toxiproxy
+#
+# Host networking: Toxiproxy runs in the same network as the apps (like tools/stack.sh, Linux or
+# a Codespace), so it reaches the engine, the APIs and the published database and Redis ports on
+# localhost directly. Every proxy and the control API (8474, no auth) listen on 127.0.0.1 only.
+name: ledgerbull-chaos
+
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    container_name: ledgerbull-toxiproxy
+    network_mode: host
+    command: ["-host=127.0.0.1", "-port=8474", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+    restart: unless-stopped
