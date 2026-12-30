@@ -1,12 +1,23 @@
 server:
   port: 8083
 spring:
+  # Phase 11: start the web layer at boot, not on the first request (the first order was slow).
+  mvc:
+    servlet:
+      load-on-startup: 1
   application:
     name: position-service
   datasource:
-    url: jdbc:postgresql://${POSITION_DB_HOST:localhost}:${POSITION_DB_PORT:5434}/${POSITION_DB_NAME:ledgerbull_position}
+    # Phase 11: never hang on a slow or cut database (Toxiproxy drills): fail a new connection
+    # after 3 s, a stuck query after 5 s, and wait at most 3 s for a free pool connection. A busy
+    # connection is never re-checked by the pool, so without socketTimeout a database that stops
+    # answering kept requests waiting (seen: over 10 s under load).
+    url: jdbc:postgresql://${POSITION_DB_HOST:localhost}:${POSITION_DB_PORT:5434}/${POSITION_DB_NAME:ledgerbull_position}?connectTimeout=3&socketTimeout=5&tcpKeepAlive=true
     username: ${POSITION_DB_USER:ledgerbull}
     password: ${POSITION_DB_PASSWORD:ledgerbull}
+    hikari:
+      connection-timeout: 3000
+      validation-timeout: 1000
   jpa:
     hibernate:
       ddl-auto: validate

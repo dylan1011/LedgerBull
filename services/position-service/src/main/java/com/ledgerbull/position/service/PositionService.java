@@ -175,12 +175,16 @@ public class PositionService {
         return SELL.equals(lot.getSide()) ? SELL : BUY;
     }
 
+    @Transactional(readOnly = true)
     public List<PositionSummaryResponse> listPositions() {
         return positionRepository.findAllByOrderBySymbolAsc().stream()
                 .map(this::buildPositionView)
                 .toList();
     }
 
+    // Phase 11: one read-only transaction, so a cut database costs one 3 s connection wait and a
+    // 503, not one wait per query (seen: no answer within 6 s with the position DB cut).
+    @Transactional(readOnly = true)
     public Optional<PositionSummaryResponse> getPosition(String symbol) {
         if (symbol == null || symbol.isBlank()) {
             return Optional.empty();

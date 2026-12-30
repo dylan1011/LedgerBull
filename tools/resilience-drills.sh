@@ -64,7 +64,7 @@ cancel "$KEEP"
 
 echo "   (resilience) R5: engine outage -> fail fast, breaker OPEN, self-recovery..."
 tools/stack.sh stop engine >/dev/null 2>&1
-check R5a "engine stopped cleanly (graceful drain)" grep -q "Server stopped cleanly" logs/engine.log
+check R5a "engine stopped cleanly (graceful drain)" wait_until 10 grep -q "Server stopped cleanly" logs/engine.log  # the line is written just after the port closes
 OUT_IDS=()
 for _ in $(seq 6); do id=$(new_id); OUT_IDS+=("$id"); limit_code "$id" >/dev/null; done
 check R5b "orders during outage get 503" bash -c "[ \"\$(curl -s -o /dev/null -w %{http_code} -XPOST localhost:8082/api/execution/orders -H 'Content-Type: application/json' -d '$(limit_json "$(new_id)")')\" = 503 ]"

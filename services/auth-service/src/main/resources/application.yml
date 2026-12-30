@@ -4,10 +4,17 @@ spring:
   application:
     name: auth-service
   datasource:
+    # Phase 11: never hang on a slow or cut database (Toxiproxy drills): fail a new connection
+    # after 3 s, a stuck query after 3 s, and wait at most 3 s for a free pool connection. A busy
+    # connection is never re-checked by the pool, so without socketTimeout a database that stops
+    # answering kept requests waiting (seen: over 10 s under load).
     # Own database ledgerbull_auth (created by tools/stack.sh on the execution Postgres server).
-    url: jdbc:postgresql://${AUTH_DB_HOST:localhost}:${AUTH_DB_PORT:5433}/${AUTH_DB_NAME:ledgerbull_auth}
+    url: jdbc:postgresql://${AUTH_DB_HOST:localhost}:${AUTH_DB_PORT:5433}/${AUTH_DB_NAME:ledgerbull_auth}?connectTimeout=3&socketTimeout=3&tcpKeepAlive=true
     username: ${AUTH_DB_USER:ledgerbull}
     password: ${AUTH_DB_PASSWORD:ledgerbull}
+    hikari:
+      connection-timeout: 3000
+      validation-timeout: 1000
   jpa:
     hibernate:
       ddl-auto: validate

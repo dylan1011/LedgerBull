@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-10, end to end.
+# LedgerBull acceptance check, Phases 0-11, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
@@ -13,6 +13,10 @@
 #                                      trace in Tempo across gateway/execution/position/engine, its
 #                                      log line in Loki has the trace id, and stopping position-service
 #                                      fires the ServiceDown alert (then it is started again)
+#   tools/verify-all.sh --chaos        Phase 11 (10-12 min): Toxiproxy faults one at a time (slow, cut,
+#                                      timeouts on engine, databases, Redis, position), a k6 smoke load
+#                                      with SLOs, a seeded 3-minute random chaos run while k6 trades,
+#                                      and safety checks on the databases and the engine book
 #   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
 #                                      restarts the signal service with the runner ON (test hooks),
 #                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
@@ -28,8 +32,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0; OBS=0
-for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; --observability) OBS=1;; esac; done
+STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0; OBS=0; CHAOS=0
+for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; --observability) OBS=1;; --chaos) CHAOS=1;; esac; done
 
 # Secrets are loaded only for the live checks (below), never for the unit suites: an exported
 # INTERNAL_SERVICE_TOKEN would turn the token check on inside the Spring/pytest test runs.
@@ -78,16 +82,23 @@ check S20 "failure drills present" test -f tools/resilience-drills.sh
 check S21 "metrics + tracing in 5 Java services" bash -c 'for s in execution-service position-service api-gateway auth-service market-data-service; do grep -q micrometer-registry-prometheus services/$s/pom.xml && grep -q micrometer-tracing-bridge-otel services/$s/pom.xml || { echo $s; exit 1; }; done'
 check S22 "observability images pinned (no :latest)" bash -c '[ "$(grep -c "image:" observability/docker-compose.yml)" = 6 ] && ! grep -E "image: .*:latest" observability/docker-compose.yml'
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  check S23 "Prometheus config + alert rules valid (promtool)" docker run --rm -v "$ROOT/observability/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
+  check S23 "Prometheus config + alert rules valid (promtool)" docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT/observability/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
 else
   rec "S23 promtool check" SKIP "docker not available"
 fi
 check S24 "dashboard JSON valid" python3 -c 'import json,sys; d=json.load(open("observability/grafana/dashboards/ledgerbull-overview.json")); assert d["uid"]=="ledgerbull-overview" and len(d["panels"])>=15'
 check S25 "gateway actuator on admin port only" grep -q 'port: ${GATEWAY_MANAGEMENT_PORT:9080}' services/api-gateway/src/main/resources/application.yml
+check S26 "chaos images pinned (toxiproxy, k6)" bash -c 'grep -q "image: ghcr.io/shopify/toxiproxy:[0-9]" chaos/docker-compose.yml && grep -q "K6_IMAGE = \"grafana/k6:[0-9]" tools/chaos/chaos.py'
+check S27 "Toxiproxy listens on 127.0.0.1 only" bash -c 'grep -q "\"-host=127.0.0.1\"" chaos/docker-compose.yml && ! grep -q "ports:" chaos/docker-compose.yml && python3 -c "import json; assert all(p[\"listen\"].startswith(\"127.0.0.1:\") for p in json.load(open(\"chaos/toxiproxy.json\")))"'
+check S28 "chaos tool compiles, k6 script present" bash -c 'python3 -B -c "import ast; ast.parse(open(\"tools/chaos/chaos.py\").read())" && test -f chaos/k6/trading.js && python3 -c "import json; assert len(json.load(open(\"chaos/toxiproxy.json\")))==6"'
+check S29 "database timeouts in 3 services" bash -c 'for s in execution-service position-service auth-service; do grep -q "socketTimeout=[0-9]" services/$s/src/main/resources/application.yml && grep -q "connection-timeout: 3000" services/$s/src/main/resources/application.yml || { echo $s; exit 1; }; done'
+check S30 "database outage answers 503 in 3 services" bash -c 'grep -q "CannotCreateTransactionException" services/execution-service/src/main/java/com/ledgerbull/execution/web/error/ExecutionExceptionHandler.java && test -f services/position-service/src/main/java/com/ledgerbull/position/web/error/DatabaseUnavailableHandler.java && test -f services/auth-service/src/main/java/com/ledgerbull/auth/web/error/DatabaseUnavailableHandler.java'
+check S31 "chaos tool unit tests" python3 -B -m unittest discover -s tools/chaos
+check S32 "gateway HTTP client: no hidden retries, big pool" grep -q "disableAutomaticRetries" services/api-gateway/src/main/java/com/ledgerbull/apigateway/http/BackendHttpClientConfig.java
 check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
-  echo "== Unit suites (Phases 0-10) =="
+  echo "== Unit suites (Phases 0-11) =="
   for svc in eureka-server config-server api-gateway market-data-service execution-service position-service auth-service; do
     echo "   running $svc tests..."
     check "U-$svc" "mvn test" mvn -B -ntp -q -f "services/$svc/pom.xml" test
@@ -104,6 +115,9 @@ if [[ $STATIC == 0 ]]; then
   if [[ -f certs/dev-secrets.env ]]; then set -a; source certs/dev-secrets.env; set +a
   else echo "   certs/dev-secrets.env missing: run tools/stack.sh up first"; fi
   TOKEN=$(login login "${LEDGERBULL_ADMIN_USERNAME:-admin}" "${LEDGERBULL_ADMIN_PASSWORD:-}" | j 'print(d["access_token"])' 2>/dev/null || echo "")
+  # Phase 11: a tripped kill switch rejects every order, so many checks below would fail for that
+  # one reason. Say so first, with the fix.
+  check L0 "trading allowed (no kill switch on; else: tools/stack.sh reset-data --yes)" tools/chaos.sh guard
   export TOKEN
   # Phase 1: live market data
   check P1a "latest BTC price"  bash -c "curl -sf localhost:8081/api/market-data/latest/BTC-USD | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"price\"]>0'"
@@ -204,7 +218,12 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
     echo "$a"; [ "$a" = "$b" ] && echo "$a" | grep -q "invalid username or password"'
   check P8l "backends refuse calls without internal token" bash -c 'for u in localhost:8082/api/execution/book/BTC-USD localhost:8083/api/positions localhost:8084/api/signals/BTC-USD localhost:8085/api/auth/me; do [ "$(command curl -s -o /dev/null -w %{http_code} $u)" = 401 ] || { echo "$u not 401"; exit 1; }; done'
   check P8m "health stays open" bash -c '[ "$(command curl -s -o /dev/null -w %{http_code} localhost:8083/actuator/health)" = 200 ] && [ "$(command curl -s -o /dev/null -w %{http_code} localhost:8084/health)" = 200 ]'
-  check P8n "order rate limit returns 429" bash -c 'for i in $(seq 65); do tgw -o /dev/null -w "%{http_code}\n" -XPOST -H "Content-Type: application/json" -d "{}" $GW/api/execution/orders; done | sort | uniq -c | tee /dev/stderr | grep -q " 429"'
+  # Phase 11: chaos mode raises the order limit on purpose (one load-test user), so 429 cannot fire.
+  if [[ -f logs/chaos.mode ]]; then
+    rec "P8n order rate limit returns 429" SKIP "chaos mode on: limit raised for the load test"
+  else
+    check P8n "order rate limit returns 429" bash -c 'for i in $(seq 65); do tgw -o /dev/null -w "%{http_code}\n" -XPOST -H "Content-Type: application/json" -d "{}" $GW/api/execution/orders; done | sort | uniq -c | tee /dev/stderr | grep -q " 429"'
+  fi
   check P8o "engine refuses plaintext gRPC" bash -c '! command curl -s -m 5 --http2-prior-knowledge -o /dev/null http://localhost:50051/'
   check P8p "engine refuses TLS without client cert" bash -c '! python3 tools/tls-probe.py 127.0.0.1 50051 "$CA"'
   check P8q "engine accepts the execution client cert" python3 tools/tls-probe.py 127.0.0.1 50051 "$CA" certs/execution-client.crt certs/execution-client.key
@@ -245,6 +264,12 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   if [[ $OBS == 1 ]]; then
     # shellcheck disable=SC1091
     source tools/observability-checks.sh
+  fi
+
+  # Phase 11: chaos and load (Toxiproxy faults, k6 SLOs, random run, safety checks)
+  if [[ $CHAOS == 1 ]]; then
+    # shellcheck disable=SC1091
+    source tools/chaos-checks.sh
   fi
 fi
 

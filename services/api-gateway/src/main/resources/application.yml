@@ -49,6 +49,8 @@ spring:
           read-timeout: 15s
   http:
     client:
+      # Phase 11: the client itself (no automatic retries, 100 connections per backend) is set in
+      # http/BackendHttpClientConfig.java.
       connect-timeout: 2s
       read-timeout: 15s
 eureka:

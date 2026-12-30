@@ -1110,6 +1110,23 @@
         "titleFormat": "{{alertname}}",
         "textFormat": "{{summary}}",
         "step": "30s"
+      },
+      {
+        "name": "Chaos faults",
+        "datasource": {
+          "type": "datasource",
+          "uid": "grafana"
+        },
+        "enable": true,
+        "iconColor": "orange",
+        "target": {
+          "type": "tags",
+          "tags": [
+            "chaos"
+          ],
+          "limit": 200,
+          "matchAny": true
+        }
       }
     ]
   },

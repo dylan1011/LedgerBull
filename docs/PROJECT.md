@@ -147,7 +147,9 @@ LedgerBull/
 | 7 | Done | Strategy runner (signal → order through execution + risk), durable signal/decision history, `source` tag, bulk fills read, fill-id keys, short lots |
 | 8 | Done | Security: auth-service (BCrypt + JWT), gateway JWT + roles + HTTPS, engine mTLS, Redis rate limits, internal service token |
 | 9 | Done | Reliability: breakers, deadlines, fail-closed, UNKNOWN-order settling, supervised engine, graceful shutdown, health probes, failure drills |
-| 10–12 | Planned | Observability, chaos, deploy |
+| 10 | Done | Observability: Prometheus metrics, Grafana dashboard, OpenTelemetry traces in Tempo, JSON logs in Loki, alerts in Alertmanager |
+| 11 | Done | Chaos and load: Toxiproxy network faults, k6 SLOs, seeded random chaos runs, safety checks on money and trade records, database timeouts and 503s |
+| 12 | Planned | Deployment and backups |
 
 ---
 
@@ -414,6 +416,70 @@ client --HTTPS + JWT--> api-gateway :8080 --(X-Internal-Token, X-Auth-User, X-Au
 - **Security:** gateway actuator only on 9080 (plain HTTP, not public); backends' actuator was already outside `/api/**` (Phase 8). Grafana admin password from `certs/dev-secrets.env`, sign-up off. Prometheus, Loki, Tempo and Alertmanager have no auth: they are for a local or private network only.
 - **Checks:** `tools/verify-all.sh --observability` (O1-O10): targets up, our metrics exist, Grafana data sources healthy, dashboard provisioned, one gateway order is one trace with gateway, execution, position and the engine call, a log line in Loki carries the order's trace id, alert rules loaded, ServiceDown fires and reaches Alertmanager when position-service is stopped, gateway metrics not on the public port. Static: S21-S25 (dependencies, pinned images, `promtool check config`, dashboard JSON, admin port).
 - **Known limits:** single Prometheus/Loki/Tempo on local disk (no HA, no long-term storage); no alert receivers outside the stack yet; the engine has no metrics endpoint of its own; Tempo and Loki run as root in dev to write their volumes.
+
+## 10f. Chaos and load testing (Phase 11)
+
+Phase 9 proved each service survives being stopped or crashed. Phase 11 tests the failures that are harder to see: links that are slow, lossy, fragmented or cut while traffic flows, and it checks the result in the databases and the engine, not only in HTTP answers.
+
+**Pieces**
+
+| Piece | Where | What it does |
+|-------|-------|--------------|
+| Toxiproxy 2.13 | `chaos/docker-compose.yml`, `chaos/toxiproxy.json` | Six TCP links: execution → engine (gRPC, mTLS passes through), execution → its Postgres, position → its Postgres, apps → Redis, position → execution API (trade record polling), execution → position API (pre-trade check). Runs with host networking (like the apps) and reaches upstreams on localhost; every proxy and the control API listen on 127.0.0.1 only. |
+| Chaos mode | `tools/stack.sh chaos on/off` | Restarts execution, position and the gateway with their addresses pointed at Toxiproxy (marker `logs/chaos.mode`; `stack.sh down` ends it). Raises the per-user order rate limit so one load-test user can trade. |
+| Chaos tool | `tools/chaos.sh` → `tools/chaos/chaos.py` (standard library only) | `status`, `faults`, `fault NAME`, `clear`, `probe`, `load`, `check`, `run`. Unit tests: `tools/chaos/test_chaos.py` (fake Toxiproxy and databases). |
+| Load | `chaos/k6/trading.js`, `grafana/k6:1.8.0` | Trades through the HTTPS gateway with the dev CA (TLS verified). Mix: 40% matching BUY/SELL pairs at one anchor price, 40% resting orders 0.2-1% away then cancelled, 20% reads. All quantity 1 near one price, so profit and loss stays near zero and the loss-limit kill switch is not tripped. |
+
+**Fault catalog** (`tools/chaos.sh faults`): for each fault the expected answer of a probe order and a time limit.
+
+| Link | Faults | Expected |
+|------|--------|----------|
+| engine | `engine_slow` 300 ms, `engine_jitter` 0-450 ms, `engine_fragmented` (small TCP pieces) | accepted, < 2.5 s |
+| engine | `engine_timeout` 2.6 s (> 2 s deadline) | 504 (outcome unknown) or 503 once the breaker opens; the UNKNOWN order is settled afterwards |
+| engine | `engine_cut` | 503 in < 1.5 s (breaker) |
+| position API | `position_slow` 400 ms / `position_timeout` 2.5 s (> 2 s read timeout) / `position_cut` | accepted / rejected fail-closed (400 or 503) |
+| execution API | `execution_api_slow`, `execution_api_cut` | orders unaffected; positions catch up afterwards |
+| execution DB | `execution_db_slow` / `execution_db_cut` / `execution_db_reset` (connections reset mid-query) | accepted / 503 in < 5 s / accepted or 503 |
+| position DB | `position_db_slow` / `position_db_cut` | accepted / fail closed |
+| Redis | `redis_slow` 200 ms / `redis_timeout` 900 ms (> 500 ms timeout) / `redis_cut` | accepted / no hang, price missing → fail closed, rate limit fails open |
+
+Faults marked hard (`engine_timeout`, `execution_db_cut`, `execution_db_reset`) can hit an order in the middle of its path; `run --safe` leaves them out.
+
+**Random chaos run** (`tools/chaos.sh run --minutes 5 --seed 42 --rate 5`): settles the system and takes the safety-check baseline, starts k6 (`chaos` profile), then repeats: pick a random fault (seeded), hold it 20-45 s, send a probe order 6 s in, remove it, wait until a probe order is accepted again (recovery time, at most 90 s), pause 5-12 s. Afterwards it settles (no UNKNOWN orders, positions caught up), runs the safety checks again and writes `logs/chaos/<run>/report.md` and `result.json`. Every fault is a Grafana annotation (tag `chaos`). The run passes only if every probe answered correctly and fast, every fault recovered on its own, k6 met the chaos SLO (no 500s, p99 < 5 s, max < 8 s, < 1% unexpected answers) and the safety checks found no new problem.
+
+**Safety checks** (`tools/chaos.sh check`), read straight from both databases (`docker exec psql`) and the engine's book:
+
+| Check | Rule |
+|-------|------|
+| I1 | each order's `filled_quantity` = sum of its trade records, as taker and as maker |
+| I2 | `remaining = original - filled`, FILLED has nothing remaining, NEW and REJECTED have nothing filled |
+| I3 | no order is still UNKNOWN once the engine answers again |
+| I4 | every execution trade record is in position-service exactly once, and nothing extra |
+| I5 | each `positions.net_quantity` = BUY minus SELL quantity of its processed trade records |
+| I6 | resting LIMIT orders in the database (NEW, PARTIALLY_FILLED) = the engine's book, per side and price level |
+
+Problems that already existed before a run (from older tests) are listed separately and do not fail it; `check --save` / `--since` do the same for the verify script.
+
+**Found and fixed in this phase**
+
+- A cut database made execution, position and auth answer 500, and a slow one could hold a request for up to 30 s (Hikari's default wait) or forever (no socket timeout). Now: `connectTimeout=3`, Hikari `connection-timeout: 3000`, and `DataAccessException` / `CannotCreateTransactionException` map to 503 with `Retry-After: 5` (no SQL or host details in the body).
+- Under load, a database that stops answering still held orders for over 10 s: the pool never re-checks a busy connection, so queries waited on a dead socket. Now `socketTimeout` is 3 s (execution, auth) and 5 s (position).
+- A fail-closed answer took 6 s when position-service was slow: execution retried its position check twice after each 2 s read timeout. Now it retries only quick failures (connection refused, instant 5xx), so a slow position-service fails closed in about 2 s.
+- With its database cut, `GET /api/positions/{symbol}` did not answer within 6 s: each of its three queries waited 3 s for a connection. The read now runs in one read-only transaction, so it is one wait and a 503.
+
+- The gateway could not reach market-data at all (`/api/market-data/**` answered 503): the container registered in Eureka under its own container hostname, which the gateway on the host cannot resolve. The load test was the first thing to read prices through the gateway. Now the container registers as `localhost:8081` (`EUREKA_INSTANCE_HOSTNAME`), and verify C1d checks the route.
+
+- Through the gateway, a position read with its database cut took 11 s although position-service answered 503 in 3 s. The Tempo trace showed two calls to position-service 5 s apart: the gateway's default HTTP client (Apache HttpClient) retried GETs that got 503, after waiting out `Retry-After: 5`. Its pool of 5 connections per backend also queued orders for 10 s+ while execution was slow. The gateway keeps the Apache client but with automatic retries off and 100 connections per backend (`BackendHttpClientConfig`). A first try with the JDK client fixed the timing but broke trace propagation (the trace stopped at the gateway), so it was replaced.
+
+- The first order after a cold start went UNKNOWN or was rejected: the gRPC channel to the engine (with its mTLS handshake) opened lazily on that first call, and the first read of a cold position-service took longer than its 2 s timeout. Execution now warms both right after start-up (`EngineWarmup`, the position check in the background until position-service answers, both bypassing the breakers), and execution and position start their web layer at boot (`load-on-startup`).
+
+- Test runs piled up losses in the one dev account until the loss-limit kill switch halted BTC-USD (-51,955 USD realized, net -247 BTC): one-sided leftovers from a run traded against the next run at another price. Now the k6 pairs only sell after their buy is in and cancel the buy if the sell fails, every resting test order is cancelled after a load or chaos run (`tools/chaos.sh cleanup`), runs refuse to start while a kill switch is on (verify L0, C0), and `tools/stack.sh reset-data --yes` starts the dev trading data fresh. The loss limit counts all realized PnL since the start, not per day; a daily window is left for Phase 12.
+
+**What the random run is built to catch** (watch the report): an order whose engine call timed out but matched anyway (I6 shows the engine book and the database disagree), a resting order hit as maker while it was UNKNOWN (I1), and a database failure after the engine matched but before the trade records were saved (I1, I6).
+
+**Checks:** `tools/verify-all.sh --chaos` (C1-C14): wiring through Toxiproxy, k6 smoke SLO, seven single-fault drills with recovery, positions read with its database cut, UNKNOWN orders settled, trade records not lost during a polling cut, a seeded 3-minute random run, safety checks since the start, Grafana annotations. Static: S26-S31 (pinned images, localhost-only ports, tool and tests, database timeouts, 503 handlers).
+
+**Limits:** faults are on TCP links, not inside processes (no CPU or memory pressure, no clock skew); one fault at a time; the market-data feed and Eureka are not proxied; the load test uses one user.
 
 ## 11. Frontend
 
