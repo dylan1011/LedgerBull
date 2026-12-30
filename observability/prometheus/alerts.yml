@@ -1,0 +1,63 @@
+# LedgerBull Phase 10 alert rules. Each one says what broke and what to look at first.
+# Thresholds are for a local paper-trading stack; tune them before any real use.
+groups:
+  - name: ledgerbull-availability
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"execution|position|auth|gateway|market-data|signal"} == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus could not scrape {{ $labels.job }} ({{ $labels.instance }}) for 30 s. Check logs/{{ $labels.job }}.log or tools/stack.sh status."
+
+      - alert: CircuitBreakerOpen
+        expr: max by (application, name) (ledgerbull_breaker_state) == 1
+        for: 20s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.application }}: breaker {{ $labels.name }} is OPEN"
+          description: "Calls from {{ $labels.application }} to {{ $labels.name }} are failing fast. The dependency is down or very slow."
+
+      - alert: Http5xxErrors
+        expr: sum by (application) (rate(http_server_requests_seconds_count{status=~"5.."}[2m])) > 0.2
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.application }} returns 5xx errors"
+          description: "More than 0.2 server errors per second for 2 minutes."
+
+  - name: ledgerbull-trading
+    rules:
+      - alert: KillSwitchTripped
+        expr: increase(ledgerbull_kill_switch_trips_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Kill switch tripped for {{ $labels.symbol }}"
+          description: "Realized loss passed the limit; new orders on {{ $labels.symbol }} are blocked until an admin resets it."
+
+      - alert: HighOrderRejectRate
+        expr: |
+          sum(rate(ledgerbull_orders_total{result="rejected"}[5m])) / sum(rate(ledgerbull_orders_total[5m])) > 0.5
+          and sum(rate(ledgerbull_orders_total[5m])) > 0.05
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than half of all orders are rejected"
+          description: "See the reject reasons panel in the LedgerBull dashboard."
+
+      - alert: StaleMarketPrice
+        expr: ledgerbull_marketdata_last_tick_age_seconds > 30
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No price for {{ $labels.symbol }} for over 30 s"
+          description: "The market data feed is silent. Orders fail closed once the cached price expires."
+
+      - alert: EngineSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(ledgerbull_engine_call_seconds_bucket[5m]))) > 0.25
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Matching engine p95 above 250 ms"
+          description: "95% of gRPC calls to the engine take longer than 250 ms (deadline is 2 s)."

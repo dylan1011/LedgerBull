@@ -4,6 +4,7 @@ import com.ledgerbull.execution.client.EngineSubmitResult;
 import com.ledgerbull.execution.client.MatchingEngineClient;
 import com.ledgerbull.execution.entity.FillEntity;
 import com.ledgerbull.execution.entity.OrderEntity;
+import com.ledgerbull.execution.metrics.OrderMetrics;
 import com.ledgerbull.execution.repository.FillRepository;
 import com.ledgerbull.execution.repository.OrderRepository;
 import com.ledgerbull.execution.risk.RiskDecision;
@@ -79,6 +80,7 @@ public class ExecutionService {
                     ? "rejected by risk"
                     : decision.reason();
             markOrderRejected(savedOrder, reason);
+            OrderMetrics.rejected(reason, validated.source());
             throw new EngineRejectedException(reason);
         }
 
@@ -93,19 +95,23 @@ public class ExecutionService {
             if (!result.response().accepted()) {
                 String reason = result.response().reject_reason();
                 markOrderRejected(savedOrder, reason);
+                OrderMetrics.rejected(reason, validated.source());
                 throw new EngineRejectedException(
                         reason != null && !reason.isBlank() ? reason : "order rejected by matching engine");
             }
             matchPersistenceService.persistMatchResults(savedOrder, result.fills());
+            OrderMetrics.accepted(validated.source());
             return result.response();
         } catch (EngineTimeoutException ex) {
             // Phase 9: the engine may have the order. Do not call it rejected; UnknownOrderResolver
             // settles it once the engine answers again.
             markOrderUnknown(savedOrder);
+            OrderMetrics.unknown(validated.source());
             throw ex;
         } catch (EngineUnavailableException ex) {
             // Never reached the engine (connection refused or circuit open): safe to reject.
             markOrderRejected(savedOrder, ex.getMessage());
+            OrderMetrics.rejected(ex.getMessage(), validated.source());
             throw ex;
         }
     }

@@ -1,0 +1,11 @@
+# LedgerBull Phase 10: local Alertmanager. Alerts are grouped and shown at http://localhost:9093
+# and in Grafana. No outside notifications are sent from a dev stack; add a receiver (Slack,
+# email, webhook) here when there is somewhere real to send them.
+route:
+  receiver: local
+  group_by: [alertname, job, application]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+receivers:
+  - name: local

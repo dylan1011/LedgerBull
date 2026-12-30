@@ -1,0 +1,94 @@
+# LedgerBull Phase 10: observability stack (all free, local, pinned versions).
+#
+#   Prometheus  :9090  metrics + alert rules       Grafana   :3001  dashboards, logs, traces
+#   Alertmanager:9093  alert routing                Loki      :3100  logs
+#   Tempo       :3200  traces (OTLP in on 4317/4318) Alloy    :12345 ships log files to Loki
+#
+# Started by `tools/stack.sh up` (set LB_OBSERVABILITY=0 to skip) or `tools/stack.sh obs up`.
+# The apps run on the host, so containers reach them at host.docker.internal.
+# Local dev only: Tempo and Loki run as root so they can write their named volumes.
+name: ledgerbull-obs
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: ledgerbull-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+      - --web.enable-remote-write-receiver   # Tempo writes service-graph metrics here
+      - --enable-feature=exemplar-storage    # latency points link to their trace
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: ledgerbull-alertmanager
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+    ports: ["9093:9093"]
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.5.3
+    container_name: ledgerbull-loki
+    user: "0"
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./loki:/etc/loki:ro
+      - loki-data:/loki
+    ports: ["3100:3100"]
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:2.8.1
+    container_name: ledgerbull-tempo
+    user: "0"
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./tempo:/etc/tempo:ro
+      - tempo-data:/var/tempo
+    ports: ["3200:3200", "4317:4317", "4318:4318"]
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.10.0
+    container_name: ledgerbull-alloy
+    command: ["run", "--server.http.listen-addr=0.0.0.0:12345", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./alloy:/etc/alloy:ro
+      - ../logs:/var/log/ledgerbull:ro           # logs/json/*.json (apps) and logs/engine.log
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # market-data runs in Docker: read its logs
+    ports: ["12345:12345"]
+    depends_on: [loki]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    container_name: ledgerbull-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # From certs/dev-secrets.env (made by tools/gen-dev-certs.sh), never a default password.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?run tools/stack.sh up first (loads certs/dev-secrets.env)}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/ledgerbull-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3001:3000"]
+    depends_on: [prometheus, loki, tempo]
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  loki-data:
+  tempo-data:
+  grafana-data:

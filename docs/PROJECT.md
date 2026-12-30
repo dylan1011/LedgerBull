@@ -384,6 +384,37 @@ client --HTTPS + JWT--> api-gateway :8080 --(X-Internal-Token, X-Auth-User, X-Au
 
 ---
 
+## 10e. Observability (Phase 10)
+
+| Signal | Where it comes from | Where it goes | Look at it |
+|--------|---------------------|---------------|------------|
+| Metrics | Micrometer `/actuator/prometheus` (execution, position, auth, market-data; gateway on admin port 9080), `prometheus_client` `/metrics` (signal) | Prometheus, scrape every 5 s, kept 3 days | Grafana *LedgerBull overview* (http://localhost:3001), Prometheus :9090 |
+| Traces | Micrometer Tracing + OpenTelemetry bridge (Java), OpenTelemetry SDK (Python), W3C `traceparent` | OTLP/HTTP :4318 → Tempo, kept 24 h | Grafana Explore → Tempo; service graph from Tempo's metrics generator |
+| Logs | Spring Boot ECS JSON to `logs/json/<name>.json` (`LOG_JSON_FILE`), Python JSON lines, engine text log, market-data container stdout | Grafana Alloy → Loki, kept 3 days; labels `app`, `service`, `level`; `trace_id` as structured metadata | Grafana Explore → Loki: `{app="ledgerbull"} \| trace_id="<id>"` |
+| Alerts | `observability/prometheus/alerts.yml` | Alertmanager :9093 (local only, no outside receiver yet) | Alertmanager UI, red annotations on the dashboard |
+
+**Our own metrics** (Prometheus names):
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `ledgerbull_orders_total` | `result` (accepted, rejected, unknown), `reason` (size_limit, notional_limit, position_limit, kill_switch, position_unavailable, price_unavailable, circuit_open, engine_unavailable, other), `source` | Every order outcome. Reasons are grouped so the label stays small; the full text is in the log line. |
+| `ledgerbull_engine_call_seconds` | `method` (SubmitOrder, CancelOrder, QueryBook), `error` | Histogram of gRPC calls to the engine, also a span in the trace. |
+| `ledgerbull_breaker_state` | `application`, `name` | 0 CLOSED, 1 OPEN, 2 HALF_OPEN (Java and Python). Plus `ledgerbull_breaker_calls_total{kind="not_permitted"}`, `ledgerbull_breaker_failure_rate`. |
+| `ledgerbull_kill_switch_trips_total`, `_resets_total` | `symbol` | Kill switch changes. `ledgerbull_risk_symbols_killed` = halted now (read from the DB at scrape time, -1 if unreachable). |
+| `ledgerbull_risk_events_total` | `type`, `symbol` | Post-trade risk events (LOSS_BREACH, POSITION_BREACH). |
+| `ledgerbull_gateway_rate_limited_total` | `bucket` (orders, api, auth) | 429 answers. `ledgerbull_gateway_rate_limit_skipped_total` = Redis down, limit not applied. |
+| `ledgerbull_marketdata_last_tick_age_seconds` | `symbol` | Seconds since the last price tick (-1 before the first). `ledgerbull_marketdata_ticks_total` counts ticks. |
+| `ledgerbull_signals_total`, `ledgerbull_strategy_decisions_total` | `symbol`, `result` / `decision`, `order_result` | Signal service output and the runner's choices. |
+
+**Alert rules:** `ServiceDown` (scrape fails 30 s), `CircuitBreakerOpen` (20 s), `Http5xxErrors` (> 0.2/s for 2 min), `KillSwitchTripped` (any trip in 5 min), `HighOrderRejectRate` (> 50% with real volume, 2 min), `StaleMarketPrice` (no tick 30 s, for 1 min), `EngineSlow` (p95 > 250 ms for 5 min).
+
+- **One request, one trace:** the gateway replaces any incoming `traceparent` with its own span before proxying (`TraceHeaderFilter`), Boot's `RestClient.Builder` carries it from execution to position and from position to execution, and the engine call is an Observation, so it is a child span with a timer. The signal service continues the trace and passes it on through `TracingTransport`. The C++ engine itself is not instrumented (its call is timed and traced from execution).
+- **Exemplars:** latency histograms carry the trace id of sample requests (Prometheus `exemplar-storage`), so a slow point on the dashboard opens its trace.
+- **Sampling:** 100% in dev (`TRACING_SAMPLE_PROBABILITY`, default 1.0). The fill poller and scheduled jobs make a few traces per second; Tempo keeps 24 h.
+- **Security:** gateway actuator only on 9080 (plain HTTP, not public); backends' actuator was already outside `/api/**` (Phase 8). Grafana admin password from `certs/dev-secrets.env`, sign-up off. Prometheus, Loki, Tempo and Alertmanager have no auth: they are for a local or private network only.
+- **Checks:** `tools/verify-all.sh --observability` (O1-O10): targets up, our metrics exist, Grafana data sources healthy, dashboard provisioned, one gateway order is one trace with gateway, execution, position and the engine call, a log line in Loki carries the order's trace id, alert rules loaded, ServiceDown fires and reaches Alertmanager when position-service is stopped, gateway metrics not on the public port. Static: S21-S25 (dependencies, pinned images, `promtool check config`, dashboard JSON, admin port).
+- **Known limits:** single Prometheus/Loki/Tempo on local disk (no HA, no long-term storage); no alert receivers outside the stack yet; the engine has no metrics endpoint of its own; Tempo and Loki run as root in dev to write their volumes.
+
 ## 11. Frontend
 
 Path: `frontend/` — Next.js + TypeScript + Tailwind scaffold.  

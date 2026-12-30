@@ -5,6 +5,7 @@ import com.ledgerbull.position.entity.RiskEventEntity;
 import com.ledgerbull.position.money.Money;
 import com.ledgerbull.position.repository.RiskEventRepository;
 import com.ledgerbull.position.service.SymbolRiskStatusService;
+import io.micrometer.core.instrument.Metrics;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
@@ -182,6 +183,7 @@ public class PostTradeRiskMonitor {
         event.setDetail(detail);
         riskEventRepository.save(event);
         log.warn("Risk event recorded: {} {} observed={} limit={} — {}", eventType, symbol, observed, limit, detail);
+        Metrics.counter("ledgerbull.risk.events", "type", eventType, "symbol", symbol).increment();
     }
 
     private static String key(String symbol, String eventType) {

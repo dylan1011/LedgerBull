@@ -29,6 +29,20 @@ eureka:
     service-url:
       defaultZone: http://localhost:8761/eureka
 management:
+  # Phase 10: traces to Tempo (OTLP/HTTP), latency histograms, an application tag on every metric.
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_PROBABILITY:1.0}
+  otlp:
+    tracing:
+      endpoint: ${OTLP_TRACES_URL:http://localhost:4318/v1/traces}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        http.client.requests: true
   endpoints:
     web:
       exposure:
@@ -50,3 +64,12 @@ marketdata:
     size: 100                # flush when this many ticks buffered...
     flush-interval-ms: 1000  # ...or every second, whichever comes first
     max-buffer: 10000        # bounded buffer; oldest ticks dropped on overflow
+# Phase 10: JSON log lines (Elastic Common Schema, with traceId and spanId) written to the file
+# named by LOG_JSON_FILE (tools/stack.sh sets logs/json/<service>.json); Grafana Alloy ships them
+# to Loki. Console output stays plain text. Empty LOG_JSON_FILE means no file.
+logging:
+  structured:
+    format:
+      file: ecs
+  file:
+    name: ${LOG_JSON_FILE:}

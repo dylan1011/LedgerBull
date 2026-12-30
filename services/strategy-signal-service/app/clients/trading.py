@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import httpx
 
 from ..resilience import CircuitBreaker
+from ..telemetry import TracingTransport
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class PositionReader:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             timeout=timeout_seconds,
-            transport=transport,
+            transport=TracingTransport(transport),
             headers=_headers(internal_token),
         )
         self.breaker = breaker or CircuitBreaker("position-service")
@@ -91,7 +92,7 @@ class OrderSender:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             timeout=timeout_seconds,
-            transport=transport,
+            transport=TracingTransport(transport),
             headers=_headers(internal_token),
         )
         self._retries = max(0, retries)

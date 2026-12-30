@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from . import telemetry
 from .bars import to_minute_bars
 from .cache import SignalCache
 from .clients.market_data import MarketDataClient, MarketDataUnavailable
@@ -100,6 +101,7 @@ class SignalService:
             state.latest = result
             state.history.append(result)
         self.cache.put(symbol, result)
+        telemetry.record_signal(result)
         if self.store is not None:
             try:
                 self.store.add_signal(result)

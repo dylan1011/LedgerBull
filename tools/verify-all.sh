@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-9, end to end.
+# LedgerBull acceptance check, Phases 0-10, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
@@ -8,6 +8,11 @@
 #   tools/verify-all.sh --resilience   Phase 9 failure drills (5-7 min): crashes and stops the engine,
 #                                      position, execution, auth, signal and Redis one at a time,
 #                                      checks fail-fast / fail-closed / clean 503s, then recovery
+#   tools/verify-all.sh --observability  Phase 10 (about 2 min): Prometheus scrapes all 6 services,
+#                                      trading metrics exist, Grafana + dashboard, one order is one
+#                                      trace in Tempo across gateway/execution/position/engine, its
+#                                      log line in Loki has the trace id, and stopping position-service
+#                                      fires the ServiceDown alert (then it is started again)
 #   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
 #                                      restarts the signal service with the runner ON (test hooks),
 #                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
@@ -23,8 +28,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0
-for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; esac; done
+STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0; OBS=0
+for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; --observability) OBS=1;; esac; done
 
 # Secrets are loaded only for the live checks (below), never for the unit suites: an exported
 # INTERNAL_SERVICE_TOKEN would turn the token check on inside the Spring/pytest test runs.
@@ -70,10 +75,19 @@ check S17 "circuit breakers in 3 Java services" bash -c 'for s in execution-serv
 check S18 "engine runs under the supervisor" grep -q 'tools/supervise.sh engine' tools/stack.sh
 check S19 "engine gRPC calls have a deadline" grep -q 'withDeadlineAfter' services/execution-service/src/main/java/com/ledgerbull/execution/client/MatchingEngineClient.java
 check S20 "failure drills present" test -f tools/resilience-drills.sh
+check S21 "metrics + tracing in 5 Java services" bash -c 'for s in execution-service position-service api-gateway auth-service market-data-service; do grep -q micrometer-registry-prometheus services/$s/pom.xml && grep -q micrometer-tracing-bridge-otel services/$s/pom.xml || { echo $s; exit 1; }; done'
+check S22 "observability images pinned (no :latest)" bash -c '[ "$(grep -c "image:" observability/docker-compose.yml)" = 6 ] && ! grep -E "image: .*:latest" observability/docker-compose.yml'
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  check S23 "Prometheus config + alert rules valid (promtool)" docker run --rm -v "$ROOT/observability/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
+else
+  rec "S23 promtool check" SKIP "docker not available"
+fi
+check S24 "dashboard JSON valid" python3 -c 'import json,sys; d=json.load(open("observability/grafana/dashboards/ledgerbull-overview.json")); assert d["uid"]=="ledgerbull-overview" and len(d["panels"])>=15'
+check S25 "gateway actuator on admin port only" grep -q 'port: ${GATEWAY_MANAGEMENT_PORT:9080}' services/api-gateway/src/main/resources/application.yml
 check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
-  echo "== Unit suites (Phases 0-9) =="
+  echo "== Unit suites (Phases 0-10) =="
   for svc in eureka-server config-server api-gateway market-data-service execution-service position-service auth-service; do
     echo "   running $svc tests..."
     check "U-$svc" "mvn test" mvn -B -ntp -q -f "services/$svc/pom.xml" test
@@ -225,6 +239,12 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   if [[ $RESIL == 1 ]]; then
     # shellcheck disable=SC1091
     source tools/resilience-drills.sh
+  fi
+
+  # Phase 10: metrics, dashboards, traces, logs and alerts
+  if [[ $OBS == 1 ]]; then
+    # shellcheck disable=SC1091
+    source tools/observability-checks.sh
   fi
 fi
 

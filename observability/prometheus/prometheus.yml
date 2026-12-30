@@ -1,0 +1,48 @@
+# LedgerBull Phase 10: what Prometheus scrapes (every 5 s) and where alerts go.
+# Apps run on the host; from this container they are host.docker.internal:<port>.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: execution
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ["host.docker.internal:8082"] }]
+
+  - job_name: position
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ["host.docker.internal:8083"] }]
+
+  - job_name: auth
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ["host.docker.internal:8085"] }]
+
+  # The gateway's actuator is on its plain-HTTP management port, not the public HTTPS 8080.
+  - job_name: gateway
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ["host.docker.internal:9080"] }]
+
+  - job_name: market-data
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ["host.docker.internal:8081"] }]
+
+  # Python service: its own metric names, so it gets the same "application" label by hand.
+  - job_name: signal
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8084"]
+        labels: { application: strategy-signal-service }
+
+  - job_name: tempo
+    static_configs: [{ targets: ["tempo:3200"] }]
+
+  - job_name: prometheus
+    static_configs: [{ targets: ["localhost:9090"] }]

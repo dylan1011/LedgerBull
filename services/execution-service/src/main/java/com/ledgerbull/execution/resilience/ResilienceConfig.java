@@ -1,7 +1,9 @@
 package com.ledgerbull.execution.resilience;
 
+import com.ledgerbull.execution.metrics.BreakerMetrics;
 import com.ledgerbull.execution.web.error.EngineUnavailableException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import java.util.List;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -34,5 +36,13 @@ public class ResilienceConfig {
     @Bean
     HealthIndicator positionServiceHealthIndicator(@Qualifier("positionServiceBreaker") CircuitBreaker breaker) {
         return new BreakerHealthIndicator(breaker);
+    }
+
+    /** Phase 10: breaker state gauges in /actuator/prometheus. */
+    @Bean
+    BreakerMetrics breakerMetrics(
+            @Qualifier("matchingEngineBreaker") CircuitBreaker engine,
+            @Qualifier("positionServiceBreaker") CircuitBreaker position) {
+        return new BreakerMetrics(List.of(engine, position));
     }
 }

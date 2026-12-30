@@ -1,0 +1,77 @@
+// LedgerBull Phase 10: ship logs to Loki.
+//  - logs/json/*.json: one JSON object per line from each app (Spring Boot ECS format, or the
+//    signal service's JSON), with traceId/spanId when the line was written inside a trace.
+//  - logs/engine.log: the C++ engine's plain text output.
+//  - the market-data container's stdout (it runs in Docker and logs ECS JSON there).
+// Labels stay few (app, service, level); trace_id is structured metadata, so a trace can be
+// found with:  {app="ledgerbull"} | trace_id="<id>"
+
+local.file_match "apps" {
+  path_targets = [{ "__path__" = "/var/log/ledgerbull/json/*.json" }]
+}
+
+loki.source.file "apps" {
+  targets    = local.file_match.apps.targets
+  forward_to = [loki.process.json.receiver]
+}
+
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "market_data" {
+  targets = discovery.docker.containers.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/ledgerbull-market-data-service"
+    action        = "keep"
+  }
+}
+
+loki.source.docker "market_data" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.market_data.output
+  forward_to = [loki.process.json.receiver]
+}
+
+loki.process "json" {
+  stage.json {
+    expressions = {
+      level    = "\"log.level\"",
+      service  = "\"service.name\"",
+      trace_id = "traceId",
+    }
+  }
+  stage.labels {
+    values = { level = "", service = "" }
+  }
+  stage.structured_metadata {
+    values = { trace_id = "" }
+  }
+  stage.static_labels {
+    values = { app = "ledgerbull" }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+local.file_match "engine" {
+  path_targets = [{ "__path__" = "/var/log/ledgerbull/engine.log" }]
+}
+
+loki.source.file "engine" {
+  targets    = local.file_match.engine.targets
+  forward_to = [loki.process.engine.receiver]
+}
+
+loki.process "engine" {
+  stage.static_labels {
+    values = { app = "ledgerbull", service = "matching-engine" }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
