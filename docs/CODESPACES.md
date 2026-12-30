@@ -24,3 +24,13 @@ v=$(ls /usr/local/sdkman/candidates/java/ | grep '^21' | head -1)
 [ -z "$v" ] && v=$(sdk list java | grep -oE '21\.[0-9.]+-tem' | head -1) && sdk install java "$v" <<< "y"
 sdk default java "$v"
 ```
+
+## Phase 12: container stack, backups, hosted demo
+
+- Container stack: `tools/stack.sh down`, then `tools/deploy.sh up` (first build takes 10-15 minutes),
+  then `tools/deploy.sh verify`. Stop with `tools/deploy.sh down`. Do not run both stacks at once.
+- Backup drill (dev stack running): `tools/verify-all.sh --skip-build --backup`.
+- Manual backup and restore: `tools/backup.sh`, then `tools/restore.sh latest --yes`.
+- Hosted demo: on vercel.com choose Add New, Project, import the GitHub repo, set Root Directory to
+  `frontend`, keep the Next.js defaults, Deploy. No environment variables are needed. Put the
+  Vercel URL in the repo's About section (Website field).

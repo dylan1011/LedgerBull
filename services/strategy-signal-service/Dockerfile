@@ -2,7 +2,9 @@ FROM python:3.13-slim
 WORKDIR /app
 RUN useradd --create-home --uid 10001 signal
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# setuptools ships with the base image; CVE-2025-47273 is fixed in 78.1.1.
+RUN pip install --no-cache-dir --upgrade "setuptools>=78.1.1" \
+ && pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 # Durable signal + decision history (SQLite). Mount a volume here to keep it across containers.
 RUN mkdir -p /app/data && chown signal:signal /app/data

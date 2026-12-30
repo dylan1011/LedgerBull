@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LedgerBull acceptance check, Phases 0-11, end to end.
+# LedgerBull acceptance check, Phases 0-12, end to end.
 #
 #   tools/verify-all.sh                unit suites + live checks (stack must be up: tools/stack.sh up)
 #   tools/verify-all.sh --static-only  file and config checks only, no stack, no builds
@@ -17,6 +17,9 @@
 #                                      timeouts on engine, databases, Redis, position), a k6 smoke load
 #                                      with SLOs, a seeded 3-minute random chaos run while k6 trades,
 #                                      and safety checks on the databases and the engine book
+#   tools/verify-all.sh --backup       Phase 12 (4-6 min): backup, a tampered backup is refused, restore,
+#                                      orders placed after the backup are gone, the book and the
+#                                      safety checks agree again. (Container stack: tools/deploy.sh verify)
 #   tools/verify-all.sh --pipeline     also run the full Phase 7 pipeline with real paper trades:
 #                                      restarts the signal service with the runner ON (test hooks),
 #                                      buys 1 and sells 1 through execution + risk, then restarts it OFF
@@ -32,15 +35,16 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
-STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0; OBS=0; CHAOS=0
-for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; --observability) OBS=1;; --chaos) CHAOS=1;; esac; done
+STATIC=0; SKIP_BUILD=0; DISRUPT=0; PIPELINE=0; RESIL=0; OBS=0; CHAOS=0; BACKUP=0
+for a in "$@"; do case $a in --static-only) STATIC=1;; --skip-build) SKIP_BUILD=1;; --disruptive) DISRUPT=1;; --pipeline) PIPELINE=1;; --resilience) RESIL=1;; --observability) OBS=1;; --chaos) CHAOS=1;; --backup) BACKUP=1;; esac; done
 
 # Secrets are loaded only for the live checks (below), never for the unit suites: an exported
 # INTERNAL_SERVICE_TOKEN would turn the token check on inside the Spring/pytest test runs.
 CA="$ROOT/certs/ca.crt"; GW=https://localhost:8080; TOKEN=""
 export CA GW TOKEN
 # Direct calls to backends carry the internal token (the gateway strips and re-adds it).
-curl() { if [[ -n ${INTERNAL_SERVICE_TOKEN:-} ]]; then command curl -H "X-Internal-Token: $INTERNAL_SERVICE_TOKEN" "$@"; else command curl "$@"; fi; }
+# Phase 12: every call has a 60 s limit, so one stuck request fails its check instead of hanging the run.
+curl() { if [[ -n ${INTERNAL_SERVICE_TOKEN:-} ]]; then command curl -m 60 -H "X-Internal-Token: $INTERNAL_SERVICE_TOKEN" "$@"; else command curl -m 60 "$@"; fi; }
 # Calls through the gateway: HTTPS with our CA and the current JWT.
 gw() { command curl -s --cacert "$CA" -H "Authorization: Bearer $TOKEN" "$@"; }
 export -f curl gw
@@ -95,6 +99,13 @@ check S29 "database timeouts in 3 services" bash -c 'for s in execution-service 
 check S30 "database outage answers 503 in 3 services" bash -c 'grep -q "CannotCreateTransactionException" services/execution-service/src/main/java/com/ledgerbull/execution/web/error/ExecutionExceptionHandler.java && test -f services/position-service/src/main/java/com/ledgerbull/position/web/error/DatabaseUnavailableHandler.java && test -f services/auth-service/src/main/java/com/ledgerbull/auth/web/error/DatabaseUnavailableHandler.java'
 check S31 "chaos tool unit tests" python3 -B -m unittest discover -s tools/chaos
 check S32 "gateway HTTP client: no hidden retries, big pool" grep -q "disableAutomaticRetries" services/api-gateway/src/main/java/com/ledgerbull/apigateway/http/BackendHttpClientConfig.java
+# Phase 12: containers, image pipeline, backups, daily loss limit
+check S33 "Dockerfile for all 8 services, none runs as root" bash -c 'for s in matching-engine eureka-server market-data-service execution-service position-service auth-service api-gateway strategy-signal-service; do f=services/$s/Dockerfile; test -f $f && grep -qE "^USER [a-z0-9]" $f && ! grep -qE "^USER (root|0)" $f || { echo $s; exit 1; }; done'
+check S34 "deploy stack: only gateway published, 127.0.0.1, no passwords" bash -c '[ "$(grep -cE "^\s+- \"127\.0\.0\.1:" deploy/docker-compose.yml)" = 2 ] && ! grep -qE "^\s+- \"?[0-9]+:[0-9]+" deploy/docker-compose.yml && ! grep -qiE "(PASSWORD|SECRET|TOKEN):\s+[^$ ]" deploy/docker-compose.yml'
+check S35 "image pipeline: Trivy gate, push only on main" bash -c 'f=.github/workflows/images.yml; grep -q "HIGH,CRITICAL" $f && grep -q "exit-code: .1." $f && grep -q "github.ref == .refs/heads/main." $f && grep -q "packages: write" $f'
+check S36 "backup + restore tools, backups/ gitignored" bash -c 'test -x tools/backup.sh -a -x tools/restore.sh -a -f tools/backup-drill.sh && git check-ignore -q backups/x && grep -q "sha256sum --quiet -c" tools/restore.sh'
+check S37 "loss limit is per UTC day by default" bash -c 'grep -q "RISK_LOSS_WINDOW:daily" services/position-service/src/main/resources/application.yml && test -f services/position-service/src/main/resources/db/migration/V9__create_daily_realized_pnl_table.sql'
+check S38 "engine cert valid for its container name" grep -q "DNS:engine" tools/gen-dev-certs.sh
 check S12 "Phase 7 migrations"    test -f services/execution-service/src/main/resources/db/migration/V3__add_source_to_orders.sql -a -f services/position-service/src/main/resources/db/migration/V8__add_execution_fill_id_to_processed_fills.sql
 
 if [[ $STATIC == 0 && $SKIP_BUILD == 0 ]]; then
@@ -270,6 +281,12 @@ print(d[\"status\"], d.get(\"signal\"), d.get(\"model_used\"), d.get(\"reason\")
   if [[ $CHAOS == 1 ]]; then
     # shellcheck disable=SC1091
     source tools/chaos-checks.sh
+  fi
+
+  # Phase 12: backup and restore drill (last: it restarts the whole stack)
+  if [[ $BACKUP == 1 ]]; then
+    # shellcheck disable=SC1091
+    source tools/backup-drill.sh
   fi
 fi
 

@@ -63,6 +63,13 @@ public class PositionServiceTestConfiguration {
         return Mockito.mock(SymbolRiskStatusRepository.class);
     }
 
+    /** Phase 12: the daily loss window store needs the database. */
+    @Bean
+    @Primary
+    com.ledgerbull.position.risk.DailyLossWindow.Store dailyLossStore() {
+        return Mockito.mock(com.ledgerbull.position.risk.DailyLossWindow.Store.class);
+    }
+
     /** No DataSource in tests, so no auto-configured transaction manager either. */
     @Bean
     @Primary

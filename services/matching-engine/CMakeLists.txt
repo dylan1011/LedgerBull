@@ -45,8 +45,27 @@ set_tests_properties(order_book_tests PROPERTIES
 # --- gRPC server (2D) — optional when gRPC is installed ---
 option(LEDGERBULL_BUILD_GRPC "Build the gRPC matching engine server" ON)
 if(LEDGERBULL_BUILD_GRPC)
-  find_package(Protobuf CONFIG REQUIRED)
-  find_package(gRPC CONFIG REQUIRED)
+  # gRPC/protobuf from a CMake package (conda, vcpkg, source build) when there is one; otherwise
+  # (Phase 12: distro packages in the Docker image, e.g. Debian libgrpc++-dev) fall back to
+  # CMake's FindProtobuf module and pkg-config, and create the same target names.
+  find_package(Protobuf CONFIG QUIET)
+  if(NOT Protobuf_FOUND)
+    find_package(Protobuf REQUIRED)
+  endif()
+  find_package(gRPC CONFIG QUIET)
+  if(NOT gRPC_FOUND)
+    find_package(PkgConfig REQUIRED)
+    find_package(Threads REQUIRED)
+    pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)
+    find_library(GRPCPP_REFLECTION_LIB grpc++_reflection REQUIRED)
+    find_program(GRPC_CPP_PLUGIN_EXE grpc_cpp_plugin REQUIRED)
+    add_library(gRPC::grpc++ INTERFACE IMPORTED)
+    target_link_libraries(gRPC::grpc++ INTERFACE PkgConfig::GRPCPP protobuf::libprotobuf Threads::Threads)
+    add_library(gRPC::grpc++_reflection INTERFACE IMPORTED)
+    target_link_libraries(gRPC::grpc++_reflection INTERFACE ${GRPCPP_REFLECTION_LIB} gRPC::grpc++)
+    add_executable(gRPC::grpc_cpp_plugin IMPORTED)
+    set_target_properties(gRPC::grpc_cpp_plugin PROPERTIES IMPORTED_LOCATION ${GRPC_CPP_PLUGIN_EXE})
+  endif()
 
   set(ME_PROTO ${CMAKE_CURRENT_SOURCE_DIR}/proto/matching_engine.proto)
   set(ME_PROTO_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)

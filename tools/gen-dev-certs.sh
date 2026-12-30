@@ -34,6 +34,8 @@ fi
 # shellcheck disable=SC1091
 # Phase 10: Grafana admin password, added to an existing file too (older setups lack it).
 grep -q '^GRAFANA_ADMIN_PASSWORD=' dev-secrets.env || echo "GRAFANA_ADMIN_PASSWORD=$(rand 12)" >> dev-secrets.env
+# Phase 12: database password for the container stack (deploy/), added the same way.
+grep -q '^DEPLOY_DB_PASSWORD=' dev-secrets.env || echo "DEPLOY_DB_PASSWORD=$(rand 16)" >> dev-secrets.env
 source ./dev-secrets.env
 
 if [[ ! -f ca.crt ]]; then
@@ -43,20 +45,28 @@ if [[ ! -f ca.crt ]]; then
   echo "created dev CA"
 fi
 
-# name, CN, extendedKeyUsage
+# name, CN, extendedKeyUsage, subjectAltName
 issue() {
-  local name=$1 cn=$2 eku=$3
-  [[ -f $name.crt ]] && return 0
+  local name=$1 cn=$2 eku=$3 san=${4:-DNS:localhost,IP:127.0.0.1}
+  # Phase 12: a cert made before a SAN was added (e.g. DNS:engine for containers) is issued again.
+  if [[ -f $name.crt ]]; then
+    local want have
+    want=$(tr ',' '\n' <<<"$san" | sed 's/^IP:/IP Address:/' | sort | paste -sd, -)
+    have=$(openssl x509 -in "$name.crt" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' ' | tr ',' '\n' | sed 's/^IPAddress:/IP Address:/' | sort | paste -sd, -)
+    [[ "$have" == "$want" ]] && return 0
+    echo "re-issuing $name.crt (subjectAltName changed)"
+  fi
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$name.key" 2>/dev/null  # PKCS#8 PEM
   openssl req -new -key "$name.key" -subj "/CN=$cn" -out "$name.csr"
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=%s\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' "$eku" > "$name.ext"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=%s\nsubjectAltName=%s\n' "$eku" "$san" > "$name.ext"
   openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -sha256 \
     -extfile "$name.ext" -out "$name.crt" 2>/dev/null
   rm -f "$name.csr" "$name.ext"
   echo "issued $name.crt ($eku)"
 }
 
-issue engine localhost serverAuth
+# DNS:engine: the name execution-service uses for the engine inside the container network.
+issue engine localhost serverAuth DNS:localhost,DNS:engine,IP:127.0.0.1
 issue execution-client execution-service clientAuth
 issue gateway localhost serverAuth
 
